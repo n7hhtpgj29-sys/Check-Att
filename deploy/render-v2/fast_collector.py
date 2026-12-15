@@ -63,7 +63,7 @@ def _read_matching_records(page, employee_no, timeout=10):
                 # table rows. Find the smallest VISIBLE result container which
                 # includes this exact employee number AND a timestamp. Never
                 # use input values (not included in innerText) as verification.
-                cards=page.evaluate("""emp => {
+                cards=page.evaluate(r"""emp => {
                     const id=emp.toUpperCase();
                     const date=/\\b\\d{1,2}\\/\\d{1,2}\\/\\d{4}\\s+\\d{1,2}:\\d{2}(?::\\d{2})?/;
                     const boundary=new RegExp('(^|[^A-Z0-9-])'+id+'(?=$|[^A-Z0-9-])','i');
