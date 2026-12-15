@@ -145,7 +145,9 @@ def scan_group(ids, shift, work_date, progress_callback=None, result_callback=No
             context.add_init_script(
                 "Object.defineProperty(navigator,'webdriver',{get:()=>undefined});")
             page = context.new_page()
-            allow_reuse = True
+            # Auto-submit UI can navigate or replace inputs after every lookup.
+            # Fresh page for each employee avoids stale AJAX/result contamination.
+            allow_reuse = False
             reuse_failures = 0
             times = []
             consecutive_source_timeouts = 0
