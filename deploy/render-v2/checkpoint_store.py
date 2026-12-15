@@ -112,30 +112,30 @@ def mark(job_id,state,reason=None):
             """,(state,reason,state,job_id))
 
 
-def recoverable(max_age_hours=5):
+def recoverable(max_age_minutes=75, max_restarts=1):
     """Recover only recently interrupted scheduled scans; do not replay stale shifts."""
-    cutoff=datetime.now(timezone.utc)-timedelta(hours=max_age_hours)
+    cutoff=datetime.now(timezone.utc)-timedelta(minutes=max_age_minutes)
     with database() as db:
         with db.cursor() as cur:
             ensure(cur)
             cur.execute("""
                 SELECT job_id,scheduled_key,trigger_type,department,shift,work_date,
-                       roster_json,started_at
+                       roster_json,started_at,restored
                 FROM attendance_v2.scan_checkpoints
                 WHERE state='running'
                 ORDER BY started_at DESC
             """)
             rows=cur.fetchall()
             pending=[]
-            for job_id,key,trigger_type,dept,shift,day,roster,started in rows:
-                if started < cutoff:
+            for job_id,key,trigger_type,dept,shift,day,roster,started,restarts in rows:
+                if started < cutoff or restarts >= max_restarts:
                     cur.execute("""
                         UPDATE attendance_v2.scan_checkpoints
                         SET state='needs_attention',
-                            failure_reason='restart_recovery_window_expired',
+                            failure_reason=%s,
                             finished_at=now()
                         WHERE job_id=%s AND state='running'
-                    """,(job_id,))
+                    """,('restart_recovery_window_expired' if started < cutoff else 'restart_limit_reached',job_id))
                     log.warning("V2 stale interrupted job needs attention: %s",job_id)
                 elif trigger_type=="scheduled":
                     pending.append(dict(job_id=job_id,scheduled_key=key,
