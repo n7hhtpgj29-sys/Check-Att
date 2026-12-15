@@ -20,7 +20,8 @@ def probe_source():
             title=page.title()[:120]
             has_input=page.locator("input").count()>0
             has_go=page.get_by_role("button",name="GO").count()>0
-            ready=status==200 and has_input and has_go
+            # New UI auto-searches after typing complete Employee No.; GO optional.
+            ready=status==200 and has_input
             return {"source":"form_ready" if ready else "unavailable",
                     "http_status":status,"page_title":title,
                     "has_input":has_input,"has_go_button":has_go,
