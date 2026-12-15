@@ -66,8 +66,7 @@ def _read_matching_records(page, employee_no, timeout=10):
                 cards=page.evaluate("""emp => {
                     const id=emp.toUpperCase();
                     const date=/\\b\\d{1,2}\\/\\d{1,2}\\/\\d{4}\\s+\\d{1,2}:\\d{2}(?::\\d{2})?/;
-                    const boundary=new RegExp('(^|[^A-Z0-9-])'+id.replace(/[.*+?^\\$\\{\\}()|[\\]\\\\]/g,'\\\\            if records:
-                return "OK", records')+'(?=$|[^A-Z0-9-])','i');
+                    const boundary=new RegExp('(^|[^A-Z0-9-])'+id+'(?=$|[^A-Z0-9-])','i');
                     const found=[];
                     for(const tag of document.querySelectorAll('article,li,div,section,main')){
                         if(tag.closest('header,nav,footer'))continue;
