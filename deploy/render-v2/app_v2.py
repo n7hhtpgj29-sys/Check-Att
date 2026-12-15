@@ -438,12 +438,12 @@ def test_one():
                 row=cur.fetchone()
         if row is None:
             return jsonify(error="employee_not_active_or_not_found"),404
-        from fast_collector import scan_group
+        from collector_v2 import query_employee
         shift_date=datetime.now(BKK).date().isoformat()
-        status=next(scan_group([row[0]],row[1],shift_date),"QUERY_ERROR")
+        result=query_employee(row[0],row[1],shift_date)
         return jsonify(employee_no=row[0],shift=row[1],work_date=shift_date,
-                       status=status,safe_to_mark_missing=False,
-                       note="Read-only single employee diagnostic. No LINE push or stored attendance.")
+                       **result)
+
     except Exception:
         app.logger.exception("V2 collector single-employee diagnostic failed")
         return jsonify(status="QUERY_ERROR",safe_to_mark_missing=False,
