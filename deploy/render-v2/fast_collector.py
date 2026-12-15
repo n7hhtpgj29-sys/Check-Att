@@ -70,24 +70,29 @@ def _one_query(page, employee_no, shift, day, refresh_page=True, read_timeout=7)
         response = page.goto(SOURCE, wait_until="domcontentloaded", timeout=12000)
         if response is None or response.status != 200:
             return "QUERY_ERROR", "SOURCE_HTTP_ERROR"
-    field = page.locator("input").first
-    field.wait_for(state="visible", timeout=5000)
-    field.fill(employee_no, timeout=4000)
-    go = page.get_by_role("button", name=re.compile(r"^\s*GO\s*$", re.I))
-    try:
-        if go.count():
-            go.first.click(timeout=5000, no_wait_after=True)
-        elif page.locator("input[type=submit]").count():
-            page.locator("input[type=submit]").first.click(timeout=5000, no_wait_after=True)
-        else:
-            # Works for source variants with a search field but no GO button.
-            field.press("Enter", timeout=5000)
-    except Exception as exc:
-        # Production continues reading when a click fails: AJAX may already
-        # have submitted, or the source may update on input.
-        log.warning("V2 collector submit issue: %s", type(exc).__name__)
+    # Current mobile attendance UI auto-submits when Employee No is complete.
+    # Trigger keydown/keyup events (fill() alone does not), then read AJAX.
+    field = page.locator("input:visible").first
+    field.wait_for(state="visible",timeout=7000)
+    field.fill("",timeout=4000)
+    field.press_sequentially(employee_no,delay=65,timeout=9000)
+    auto_wait=min(4.0,max(2.0,read_timeout/4))
+    reason,found=_read_matching_records(page,employee_no,timeout=auto_wait)
+    if not found:
+        # Legacy forms need an explicit GO click. Do not press Enter on
+        # a modern auto-submitting form: that can submit twice.
+        try:
+            go=page.get_by_role("button",name=re.compile(r"^\\s*GO\\s*$",re.I))
+            submit=page.locator("input[type=submit]:visible")
+            if go.count() and go.first.is_visible():
+                go.first.click(timeout=5000,no_wait_after=True)
+            elif submit.count():
+                submit.first.click(timeout=5000,no_wait_after=True)
+        except Exception as exc:
+            log.warning("V2 legacy GO fallback failed: %s",type(exc).__name__)
+        reason,found=_read_matching_records(page,employee_no,
+                                             timeout=max(3.0,read_timeout-auto_wait))
 
-    reason, found = _read_matching_records(page, employee_no, timeout=read_timeout)
     if not found:
         return ("QUERY_ERROR" if reason == "BAD_TIMESTAMP_FORMAT" else "INCOMPLETE"), reason
 
