@@ -59,6 +59,7 @@ def query_employee(employee_no, shift="D", work_date=None):
             # scan details, names, or the entered Employee No in diagnostics.
             responses=[]
             page_errors=[]
+            response_shape=[]
             def on_response(resp):
                 try:
                     if resp.request.resource_type in ("xhr","fetch","document"):
@@ -68,6 +69,23 @@ def query_employee(employee_no, shift="D", work_date=None):
                             "method":resp.request.method,
                             "content_type":(resp.headers.get("content-type") or "").split(";")[0][:50]
                         })
+                        if resp.request.resource_type in ("xhr","fetch") and "json" in (resp.headers.get("content-type") or "").lower():
+                            try:
+                                payload=resp.json()
+                                shape={"root_type":type(payload).__name__}
+                                if isinstance(payload,dict):
+                                    shape["top_level_keys"]=[str(k)[:40] for k in list(payload)[:18]]
+                                    shape["top_level_types"]={str(k)[:40]:type(v).__name__ for k,v in list(payload.items())[:18]}
+                                    shape["array_lengths"]={str(k)[:40]:len(v) for k,v in list(payload.items())[:18] if isinstance(v,list)}
+                                elif isinstance(payload,list):
+                                    shape["root_length"]=len(payload)
+                                    if payload:
+                                        shape["first_item_type"]=type(payload[0]).__name__
+                                        if isinstance(payload[0],dict):
+                                            shape["first_item_keys"]=[str(k)[:40] for k in list(payload[0])[:18]]
+                                response_shape.append(shape)
+                            except Exception as exc:
+                                response_shape.append({"shape_error":type(exc).__name__})
                 except Exception:
                     pass
             page.on("response",on_response)
@@ -82,7 +100,7 @@ def query_employee(employee_no, shift="D", work_date=None):
                     const txt=document.body?.innerText||'';
                     const visible=el=>!!(el.getClientRects().length);
                     const ids=Array.from(document.querySelectorAll('input')).filter(visible);
-                    const date=txt.match(/\\b\\d{1,2}\\/\\d{1,2}\\/\\d{4}\\s+\\d{1,2}:\\d{2}/g)||[];
+                    const date=txt.match(new RegExp('[0-9]{1,2}/[0-9]{1,2}/[0-9]{4}[^0-9]{0,5}[0-9]{1,2}:[0-9]{2}','g'))||[];
                     return {
                         page_title_present:!!document.title,
                         page_text_length:txt.length,
@@ -104,8 +122,10 @@ def query_employee(employee_no, shift="D", work_date=None):
                     };
                 }""",employee_no)
             except Exception as exc:
-                diagnostic={"telemetry_error":type(exc).__name__}
+                diagnostic={"telemetry_error":type(exc).__name__,
+                            "telemetry_error_message":str(exc).splitlines()[0][:180]}
             diagnostic["network"]=responses[-12:]
+            diagnostic["json_shape"]=response_shape[-4:]
             diagnostic["browser_errors"]=page_errors[-5:]
             return {"status":status,"reason":reason,
                     "diagnostic":diagnostic,
