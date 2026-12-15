@@ -60,6 +60,7 @@ def query_employee(employee_no, shift="D", work_date=None):
             responses=[]
             page_errors=[]
             response_shape=[]
+            posted_queries=[]
             def on_response(resp):
                 try:
                     if resp.request.resource_type in ("xhr","fetch","document"):
@@ -76,6 +77,26 @@ def query_employee(employee_no, shift="D", work_date=None):
                             response_shape.append(resp)
                 except Exception:
                     pass
+            def on_request(req):
+                try:
+                    if req.resource_type not in ("xhr","fetch") or req.method!="POST":
+                        return
+                    raw=(req.post_data or "")
+                    # Never retain/return the request body or any ID value.
+                    matching=employee_no.upper() in raw.upper()
+                    has_partial=any(employee_no[:n].upper() in raw.upper()
+                                    for n in range(3,len(employee_no)))
+                    posted_queries.append({
+                        "body_bytes":len(raw.encode("utf-8")),
+                        "contains_full_employee_no":matching,
+                        "contains_partial_employee_no":has_partial,
+                        "body_format":("json" if raw.lstrip().startswith(("{","["))
+                                       else "form" if "=" in raw else "other"),
+                        "content_type":req.headers.get("content-type","").split(";")[0][:50]
+                    })
+                except Exception:
+                    pass
+            page.on("request",on_request)
             page.on("response",on_response)
             page.on("pageerror",lambda err:page_errors.append(type(err).__name__))
             try:
@@ -133,6 +154,7 @@ def query_employee(employee_no, shift="D", work_date=None):
                 except Exception as exc:
                     shapes.append({"shape_error":type(exc).__name__})
             diagnostic["network"]=responses[-12:]
+            diagnostic["outgoing_queries"]=posted_queries[-8:]
             diagnostic["json_shape"]=shapes
             diagnostic["browser_errors"]=page_errors[-5:]
             return {"status":status,"reason":reason,
