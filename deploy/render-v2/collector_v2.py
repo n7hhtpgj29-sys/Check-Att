@@ -55,13 +55,61 @@ def query_employee(employee_no, shift="D", work_date=None):
             ctx.add_init_script(
                 "Object.defineProperty(navigator,'webdriver',{get:()=>undefined});")
             page=ctx.new_page()
+            # Structural telemetry only. Never return response bodies, employee
+            # scan details, names, or the entered Employee No in diagnostics.
+            responses=[]
+            page_errors=[]
+            def on_response(resp):
+                try:
+                    if resp.request.resource_type in ("xhr","fetch","document"):
+                        responses.append({
+                            "type":resp.request.resource_type,
+                            "status":resp.status,
+                            "method":resp.request.method,
+                            "content_type":(resp.headers.get("content-type") or "").split(";")[0][:50]
+                        })
+                except Exception:
+                    pass
+            page.on("response",on_response)
+            page.on("pageerror",lambda err:page_errors.append(type(err).__name__))
             try:
                 status,reason=_one_query(page,employee_no,shift,wd,
                                          refresh_page=True,read_timeout=20)
             except Exception as exc:
                 status,reason="QUERY_ERROR",type(exc).__name__
+            try:
+                diagnostic=page.evaluate(r"""emp => {
+                    const txt=document.body?.innerText||'';
+                    const visible=el=>!!(el.getClientRects().length);
+                    const ids=Array.from(document.querySelectorAll('input')).filter(visible);
+                    const date=txt.match(/\\b\\d{1,2}\\/\\d{1,2}\\/\\d{4}\\s+\\d{1,2}:\\d{2}/g)||[];
+                    return {
+                        page_title_present:!!document.title,
+                        page_text_length:txt.length,
+                        page_contains_employee_id:txt.toUpperCase().includes(emp.toUpperCase()),
+                        visible_inputs:ids.map(x=>({
+                            type:x.type,placeholder_present:!!x.placeholder,
+                            max_length:x.maxLength,
+                            matches_entered_employee:x.value.toUpperCase()===emp.toUpperCase(),
+                            has_inline_input_handler:!!(x.oninput||x.getAttribute('oninput'))
+                        })).slice(0,6),
+                        table_rows:document.querySelectorAll('table tbody tr').length,
+                        cards:document.querySelectorAll('article,section,[class*=card],[class*=result]').length,
+                        iframes:document.querySelectorAll('iframe').length,
+                        date_time_occurrences:date.length,
+                        loading_indicators:document.querySelectorAll(
+                            '[aria-busy=true],[role=progressbar],.spinner,.loading').length,
+                        visible_buttons:Array.from(document.querySelectorAll('button,input[type=submit]'))
+                            .filter(visible).length
+                    };
+                }""",employee_no)
+            except Exception as exc:
+                diagnostic={"telemetry_error":type(exc).__name__}
+            diagnostic["network"]=responses[-12:]
+            diagnostic["browser_errors"]=page_errors[-5:]
             return {"status":status,"reason":reason,
+                    "diagnostic":diagnostic,
                     "safe_to_mark_missing":False,
-                    "note":"One-person read-only collector test; no LINE sent."}
+                    "note":"Read-only structural diagnostic; no personal scan data or LINE sent."}
         finally:
             browser.close()
