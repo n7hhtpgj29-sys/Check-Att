@@ -44,12 +44,20 @@ def _read_matching_records(page, employee_no, timeout=10):
             )
             records = []
             for values in rows:
-                if len(values) < 4 or str(values[1]).strip().upper() != employee_no.upper():
+                # The redesigned result table may reorder columns. Require
+                # an exact employee-number cell, but locate the date/time in
+                # any other cell instead of assuming fixed index 1 and 3.
+                if not values:
+                    continue
+                exact = any(str(cell).strip().upper() == employee_no.upper()
+                            for cell in values)
+                if not exact:
                     continue
                 saw_employee = True
-                parsed = _parse_scan(values[3])
-                if parsed is not None:
-                    records.append(parsed)
+                for value in values:
+                    parsed = _parse_scan(value)
+                    if parsed is not None:
+                        records.append(parsed)
             if records:
                 return "OK", records
         except Exception as exc:
