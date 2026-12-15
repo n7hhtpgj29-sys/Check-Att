@@ -58,6 +58,37 @@ def _read_matching_records(page, employee_no, timeout=10):
                     parsed = _parse_scan(value)
                     if parsed is not None:
                         records.append(parsed)
+            if not records:
+                # Some versions render results as responsive cards rather than
+                # table rows. Find the smallest VISIBLE result container which
+                # includes this exact employee number AND a timestamp. Never
+                # use input values (not included in innerText) as verification.
+                cards=page.evaluate("""emp => {
+                    const id=emp.toUpperCase();
+                    const date=/\\b\\d{1,2}\\/\\d{1,2}\\/\\d{4}\\s+\\d{1,2}:\\d{2}(?::\\d{2})?/;
+                    const boundary=new RegExp('(^|[^A-Z0-9-])'+id.replace(/[.*+?^\\$\\{\\}()|[\\]\\\\]/g,'\\\\            if records:
+                return "OK", records')+'(?=$|[^A-Z0-9-])','i');
+                    const found=[];
+                    for(const tag of document.querySelectorAll('article,li,div,section,main')){
+                        if(tag.closest('header,nav,footer'))continue;
+                        if(tag.offsetWidth===0&&tag.offsetHeight===0)continue;
+                        const text=(tag.innerText||'').trim();
+                        if(text.length<16||text.length>450)continue;
+                        if(!boundary.test(text)||!date.test(text))continue;
+                        found.push(text);
+                    }
+                    found.sort((a,b)=>a.length-b.length);
+                    return found.slice(0,2);
+                }""",employee_no)
+                for card in cards:
+                    if re.search(r'(?<![A-Z0-9-])'+re.escape(employee_no)+r'(?![A-Z0-9-])',card,re.I):
+                        saw_employee=True
+                        for match in DATE_TIME.finditer(card):
+                            parsed=_parse_scan(match.group(0))
+                            if parsed is not None:
+                                records.append(parsed)
+                        if records:
+                            break
             if records:
                 return "OK", records
         except Exception as exc:
