@@ -10,8 +10,8 @@ COPY deploy/render-v2/webhook_bridge.py ./webhook_bridge.py
 COPY deploy/render-v2/scheduler_v2.py ./scheduler_v2.py
 COPY deploy/render-v2/gunicorn_config.py ./gunicorn_config.py
 COPY deploy/render-v2/fast_collector.py ./fast_collector.py
-ENV PLAYWRIGHT_HEADLESS=0
+ENV PLAYWRIGHT_HEADLESS=1
 ENV TZ=Asia/Bangkok
 ENV PORT=10000
 EXPOSE 10000
-CMD ["sh","-c","xvfb-run -a gunicorn --config gunicorn_config.py --workers 1 --worker-class gthread --threads 4 --timeout 360 --bind 0.0.0.0:${PORT:-10000} app_v2:app"]
+CMD ["sh","-c","gunicorn --config gunicorn_config.py --workers 1 --worker-class gthread --threads 4 --timeout 360 --bind 0.0.0.0:${PORT:-10000} app_v2:app"]
