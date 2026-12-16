@@ -9,6 +9,9 @@ from collector_v2 import SOURCE
 import logging
 import re
 import time
+from threading import Lock
+
+BROWSER_MUTEX = Lock()
 
 log = logging.getLogger(__name__)
 BKK = ZoneInfo("Asia/Bangkok")
@@ -159,136 +162,137 @@ def scan_group(ids, shift, work_date, progress_callback=None, result_callback=No
     # Keep a result slot for every employee until all retry passes complete.
     restored = resumed or {}
     outcomes = [restored.get(emp) if restored.get(emp) in ("SCAN_FOUND","NO_SCAN_IN_WINDOW") else "INCOMPLETE" for emp in ids]
-    with sync_playwright() as pw:
-        browser = pw.chromium.launch(
-            headless=True,
-            args=["--no-sandbox", "--disable-dev-shm-usage",
-                  "--disable-gpu", "--no-zygote", "--disable-extensions",
-                  "--disable-blink-features=AutomationControlled"])
-        try:
-            context = browser.new_context(
-                ignore_https_errors=True, locale="en-US",
-                timezone_id="Asia/Bangkok",
-                viewport={"width": 1280, "height": 900},
-                user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-                           "AppleWebKit/537.36 (KHTML, like Gecko) "
-                           "Chrome/140.0.0.0 Safari/537.36")
-            context.route("**/*", lambda route: route.abort() if route.request.resource_type in ("image","font","media") else route.continue_())
-            context.add_init_script(
-                "Object.defineProperty(navigator,'webdriver',{get:()=>undefined});")
-            page = context.new_page()
-            page.set_default_timeout(12000)
-            # Auto-submit UI can navigate or replace inputs after every lookup.
-            # Fresh page for each employee avoids stale AJAX/result contamination.
-            allow_reuse = False
-            reuse_failures = 0
-            times = []
-            consecutive_source_timeouts = 0
-            # First pass: fast AJAX query where verified, then fresh-page retry.
-            # Never synthesize QUERY_ERROR for people not yet queried.
-            for i, employee_no in enumerate(ids):
-                if restored.get(employee_no) in ("SCAN_FOUND","NO_SCAN_IN_WINDOW"):
-                    if progress_callback:
-                        progress_callback(stage="first_pass",checked=i+1,total=len(ids),
-                            retry_pending=sum(x in ("QUERY_ERROR","INCOMPLETE") for x in outcomes[:i+1]))
-                    continue
-                started = time.monotonic()
-                result, reason = "INCOMPLETE", "NO_VERIFIED_ROWS"
-                for attempt in range(2):
-                    reuse = (attempt == 0 and i > 0 and allow_reuse)
-                    try:
-                        result, reason = _one_query(
-                            page, employee_no, shift, day,
-                            refresh_page=not reuse,
-                            read_timeout=5 if reuse else 15)
-                    except Exception as exc:
-                        result, reason = "QUERY_ERROR", type(exc).__name__
+    with BROWSER_MUTEX:
+        with sync_playwright() as pw:
+            browser = pw.chromium.launch(
+                headless=True,
+                args=["--no-sandbox", "--disable-dev-shm-usage",
+                      "--disable-gpu", "--no-zygote", "--disable-extensions",
+                      "--disable-blink-features=AutomationControlled"])
+            try:
+                context = browser.new_context(
+                    ignore_https_errors=True, locale="en-US",
+                    timezone_id="Asia/Bangkok",
+                    viewport={"width": 1280, "height": 900},
+                    user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                               "AppleWebKit/537.36 (KHTML, like Gecko) "
+                               "Chrome/140.0.0.0 Safari/537.36")
+                context.route("**/*", lambda route: route.abort() if route.request.resource_type in ("image","font","media") else route.continue_())
+                context.add_init_script(
+                    "Object.defineProperty(navigator,'webdriver',{get:()=>undefined});")
+                page = context.new_page()
+                page.set_default_timeout(12000)
+                # Auto-submit UI can navigate or replace inputs after every lookup.
+                # Fresh page for each employee avoids stale AJAX/result contamination.
+                allow_reuse = False
+                reuse_failures = 0
+                times = []
+                consecutive_source_timeouts = 0
+                # First pass: fast AJAX query where verified, then fresh-page retry.
+                # Never synthesize QUERY_ERROR for people not yet queried.
+                for i, employee_no in enumerate(ids):
+                    if restored.get(employee_no) in ("SCAN_FOUND","NO_SCAN_IN_WINDOW"):
+                        if progress_callback:
+                            progress_callback(stage="first_pass",checked=i+1,total=len(ids),
+                                retry_pending=sum(x in ("QUERY_ERROR","INCOMPLETE") for x in outcomes[:i+1]))
+                        continue
+                    started = time.monotonic()
+                    result, reason = "INCOMPLETE", "NO_VERIFIED_ROWS"
+                    for attempt in range(2):
+                        reuse = (attempt == 0 and i > 0 and allow_reuse)
                         try:
-                            page.close()
-                        except Exception:
-                            pass
-                        page = context.new_page()
-                    if result in ("SCAN_FOUND", "NO_SCAN_IN_WINDOW"):
+                            result, reason = _one_query(
+                                page, employee_no, shift, day,
+                                refresh_page=not reuse,
+                                read_timeout=5 if reuse else 15)
+                        except Exception as exc:
+                            result, reason = "QUERY_ERROR", type(exc).__name__
+                            try:
+                                page.close()
+                            except Exception:
+                                pass
+                            page = context.new_page()
+                        if result in ("SCAN_FOUND", "NO_SCAN_IN_WINDOW"):
+                            if reuse:
+                                reuse_failures = 0
+                            break
                         if reuse:
-                            reuse_failures = 0
-                        break
-                    if reuse:
-                        reuse_failures += 1
-                        if reuse_failures >= 3:
-                            allow_reuse = False
-                    if attempt == 0:
-                        page.wait_for_timeout(350)
-                if result=="QUERY_ERROR" and reason=="TimeoutError":
-                    consecutive_source_timeouts += 1
-                else:
-                    consecutive_source_timeouts = 0
-                outcomes[i] = result
-                if result_callback:
-                    result_callback(employee_no,result,"first_pass")
-                if progress_callback:
-                    progress_callback(stage="first_pass", checked=i + 1,
-                                      total=len(ids), retry_pending=sum(s in ("QUERY_ERROR", "INCOMPLETE") for s in outcomes[:i+1]))
-                if result in ("QUERY_ERROR", "INCOMPLETE"):
-                    log.warning("V2 initial scan unverified index=%d reason=%s status=%s",
-                                i + 1, reason, result)
-                times.append(time.monotonic() - started)
-                if (i + 1) % 10 == 0 or i + 1 == len(ids):
-                    recent = times[-10:]
-                    log.info("V2 first pass %d/%d avg_last_10=%.2fs pending=%d",
-                             i + 1, len(ids), sum(recent)/len(recent),
-                             sum(s in ("QUERY_ERROR", "INCOMPLETE") for s in outcomes[:i+1]))
-                if consecutive_source_timeouts >= 6:
-                    # Do not wait hours on a source that cannot load. These are
-                    # explicitly unverified QUERY_ERROR, never 'No Scan'.
-                    log.error("V2 source outage: %d consecutive navigation timeouts; unqueried employees remain QUERY_ERROR",
-                              consecutive_source_timeouts)
-                    for remaining_index in range(i+1,len(ids)):
-                        if outcomes[remaining_index] in ("SCAN_FOUND","NO_SCAN_IN_WINDOW"):
-                            continue
-                        outcomes[remaining_index]="QUERY_ERROR"
-                        if result_callback:
-                            result_callback(ids[remaining_index],"QUERY_ERROR","source_unavailable_not_queried")
-                    break
-                page.wait_for_timeout(120)
-
-            # Second phase: retry ONLY unverified employees using a fresh page.
-            # No successful employee is queried again within this job.
-            if consecutive_source_timeouts >= 6:
-                log.error("V2 skipping retry passes because the attendance source is unavailable")
-            for retry_round in (() if consecutive_source_timeouts >= 6 else (1, 2)):
-                pending = [i for i, status in enumerate(outcomes)
-                           if status in ("QUERY_ERROR", "INCOMPLETE")]
-                if not pending:
-                    break
-                log.info("V2 retry pass %d pending=%d", retry_round, len(pending))
-                if progress_callback:
-                    progress_callback(stage="retry_"+str(retry_round), checked=len(ids),
-                                      total=len(ids), retry_pending=len(pending))
-                # Small cooldown prevents immediate overload when source is slow.
-                page.wait_for_timeout(2000)
-                for i in pending:
-                    employee_no = ids[i]
-                    try:
-                        result, reason = _one_query(
-                            page, employee_no, shift, day,
-                            refresh_page=True, read_timeout=20)
-                    except Exception as exc:
-                        result, reason = "QUERY_ERROR", type(exc).__name__
-                        try:
-                            page.close()
-                        except Exception:
-                            pass
-                        page = context.new_page()
+                            reuse_failures += 1
+                            if reuse_failures >= 3:
+                                allow_reuse = False
+                        if attempt == 0:
+                            page.wait_for_timeout(350)
+                    if result=="QUERY_ERROR" and reason=="TimeoutError":
+                        consecutive_source_timeouts += 1
+                    else:
+                        consecutive_source_timeouts = 0
                     outcomes[i] = result
                     if result_callback:
-                        result_callback(employee_no,result,"retry_"+str(retry_round))
+                        result_callback(employee_no,result,"first_pass")
+                    if progress_callback:
+                        progress_callback(stage="first_pass", checked=i + 1,
+                                          total=len(ids), retry_pending=sum(s in ("QUERY_ERROR", "INCOMPLETE") for s in outcomes[:i+1]))
                     if result in ("QUERY_ERROR", "INCOMPLETE"):
-                        log.warning("V2 retry pass=%d index=%d reason=%s status=%s",
-                                    retry_round, i + 1, reason, result)
-                    page.wait_for_timeout(300)
+                        log.warning("V2 initial scan unverified index=%d reason=%s status=%s",
+                                    i + 1, reason, result)
+                    times.append(time.monotonic() - started)
+                    if (i + 1) % 10 == 0 or i + 1 == len(ids):
+                        recent = times[-10:]
+                        log.info("V2 first pass %d/%d avg_last_10=%.2fs pending=%d",
+                                 i + 1, len(ids), sum(recent)/len(recent),
+                                 sum(s in ("QUERY_ERROR", "INCOMPLETE") for s in outcomes[:i+1]))
+                    if consecutive_source_timeouts >= 6:
+                        # Do not wait hours on a source that cannot load. These are
+                        # explicitly unverified QUERY_ERROR, never 'No Scan'.
+                        log.error("V2 source outage: %d consecutive navigation timeouts; unqueried employees remain QUERY_ERROR",
+                                  consecutive_source_timeouts)
+                        for remaining_index in range(i+1,len(ids)):
+                            if outcomes[remaining_index] in ("SCAN_FOUND","NO_SCAN_IN_WINDOW"):
+                                continue
+                            outcomes[remaining_index]="QUERY_ERROR"
+                            if result_callback:
+                                result_callback(ids[remaining_index],"QUERY_ERROR","source_unavailable_not_queried")
+                        break
+                    page.wait_for_timeout(120)
 
-            for result in outcomes:
-                yield result
-            context.close()
-        finally:
-            browser.close()
+                # Second phase: retry ONLY unverified employees using a fresh page.
+                # No successful employee is queried again within this job.
+                if consecutive_source_timeouts >= 6:
+                    log.error("V2 skipping retry passes because the attendance source is unavailable")
+                for retry_round in (() if consecutive_source_timeouts >= 6 else (1, 2)):
+                    pending = [i for i, status in enumerate(outcomes)
+                               if status in ("QUERY_ERROR", "INCOMPLETE")]
+                    if not pending:
+                        break
+                    log.info("V2 retry pass %d pending=%d", retry_round, len(pending))
+                    if progress_callback:
+                        progress_callback(stage="retry_"+str(retry_round), checked=len(ids),
+                                          total=len(ids), retry_pending=len(pending))
+                    # Small cooldown prevents immediate overload when source is slow.
+                    page.wait_for_timeout(2000)
+                    for i in pending:
+                        employee_no = ids[i]
+                        try:
+                            result, reason = _one_query(
+                                page, employee_no, shift, day,
+                                refresh_page=True, read_timeout=20)
+                        except Exception as exc:
+                            result, reason = "QUERY_ERROR", type(exc).__name__
+                            try:
+                                page.close()
+                            except Exception:
+                                pass
+                            page = context.new_page()
+                        outcomes[i] = result
+                        if result_callback:
+                            result_callback(employee_no,result,"retry_"+str(retry_round))
+                        if result in ("QUERY_ERROR", "INCOMPLETE"):
+                            log.warning("V2 retry pass=%d index=%d reason=%s status=%s",
+                                        retry_round, i + 1, reason, result)
+                        page.wait_for_timeout(300)
+
+                for result in outcomes:
+                    yield result
+                context.close()
+            finally:
+                browser.close()
