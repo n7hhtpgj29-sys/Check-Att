@@ -14,4 +14,4 @@ ENV PLAYWRIGHT_HEADLESS=1
 ENV TZ=Asia/Bangkok
 ENV PORT=10000
 EXPOSE 10000
-CMD ["sh","-c","gunicorn --config gunicorn_config.py --workers 1 --worker-class gthread --threads 4 --timeout 360 --bind 0.0.0.0:${PORT:-10000} app_v2:app"]
+CMD ["sh","-c","gunicorn --config gunicorn_config.py --workers 1 --worker-class gthread --threads 2 --timeout 360 --bind 0.0.0.0:${PORT:-10000} app_v2:app"]
