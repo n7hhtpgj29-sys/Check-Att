@@ -161,8 +161,9 @@ def scan_group(ids, shift, work_date, progress_callback=None, result_callback=No
     outcomes = [restored.get(emp) if restored.get(emp) in ("SCAN_FOUND","NO_SCAN_IN_WINDOW") else "INCOMPLETE" for emp in ids]
     with sync_playwright() as pw:
         browser = pw.chromium.launch(
-            headless=False,
+            headless=True,
             args=["--no-sandbox", "--disable-dev-shm-usage",
+                  "--disable-gpu", "--no-zygote", "--disable-extensions",
                   "--disable-blink-features=AutomationControlled"])
         try:
             context = browser.new_context(
@@ -172,9 +173,11 @@ def scan_group(ids, shift, work_date, progress_callback=None, result_callback=No
                 user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
                            "AppleWebKit/537.36 (KHTML, like Gecko) "
                            "Chrome/140.0.0.0 Safari/537.36")
+            context.route("**/*", lambda route: route.abort() if route.request.resource_type in ("image","font","media") else route.continue_())
             context.add_init_script(
                 "Object.defineProperty(navigator,'webdriver',{get:()=>undefined});")
             page = context.new_page()
+            page.set_default_timeout(12000)
             # Auto-submit UI can navigate or replace inputs after every lookup.
             # Fresh page for each employee avoids stale AJAX/result contamination.
             allow_reuse = False
