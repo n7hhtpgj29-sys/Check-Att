@@ -30,7 +30,7 @@ def home():
 <main><h2>Attendance V2 — Staging</h2><p>Private employee roster and missing candidates. Review all-department no-scan results. LINE requires configuration.</p>
 <label>Admin token (kept in this browser tab only)<input id="token" type="password" autocomplete="off"></label>
 <p><label>กะ <select id="test-shift"><option value="D">Today (D)</option><option value="N">Tonight (N)</option></select></label> <label>วันที่ <input id="work-date" type="date"></label></p>
-<p><button onclick="progress()">ตรวจสถานะปัจจุบัน</button> <button onclick="display('/api/v2/run-health')">ประวัติงาน / งานตรวจค้าง</button> <button onclick="smokeWebhook()">ทดสอบ Webhook (ไม่ส่ง LINE)</button> <button type="button" onclick="runScheduledTest()">ทดสอบ Scheduled Run จริง (ส่ง LINE เมื่อเสร็จ)</button> <button onclick="runGroup()">ตรวจทุกแผนก</button> <button onclick="loadMissing()">สรุปรายชื่อไม่สแกน</button> <button onclick="auditRoster()">ตรวจยอดทะเบียน</button> <button onclick="sendLine()">ส่ง LINE</button></p><p><label>ทดสอบการอ่านจากเว็บต้นทาง 1 คน (ไม่ส่ง LINE): <input id="diag-emp" placeholder="EMP NO." maxlength="24" style="max-width:145px"></label> <button type="button" onclick="testOne()">ทดสอบ 1 คน</button></p>
+<p><button onclick="progress()">ตรวจสถานะปัจจุบัน</button> <button onclick="display('/api/v2/run-health')">ประวัติงาน / งานตรวจค้าง</button> <button onclick="smokeWebhook()">ทดสอบ Webhook (ไม่ส่ง LINE)</button> <button type="button" onclick="runScheduledTest()">ทดสอบ Scheduled Run จริง (ส่ง LINE เมื่อเสร็จ)</button> <button onclick="runGroup()">ตรวจทุกแผนก</button> <button onclick="loadMissing()">สรุปรายชื่อไม่สแกน</button> <button onclick="auditRoster()">ตรวจยอดทะเบียน</button> <button onclick="sendLine()">ส่ง LINE</button></p><p><button type="button" onclick="sourceProbe()">ตรวจการเชื่อมต่อเว็บต้นทาง (ไม่อ่านข้อมูลพนักงาน)</button></p><p><label>ทดสอบการอ่านจากเว็บต้นทาง 1 คน (ไม่ส่ง LINE): <input id="diag-emp" placeholder="EMP NO." maxlength="24" style="max-width:145px"></label> <button type="button" onclick="testOne()">ทดสอบ 1 คน</button></p>
 <div style="border:1px solid #d5deef;border-radius:10px;padding:14px;margin:14px 0">
 <strong>นำเข้าทะเบียนพนักงาน / Employee Roster</strong><p style="margin:8px 0;font-size:13px">รองรับ CSV: Emp., Name, Dept, SHIFT (DS/NS หรือ D/N)</p>
 <input type="file" id="roster-file" accept=".csv,text/csv" style="width:100%;max-width:100%;box-sizing:border-box">
@@ -45,7 +45,7 @@ function headers(){return {'X-Admin-Token':sessionStorage.getItem('v2-admin-toke
 document.getElementById('token').value=sessionStorage.getItem('v2-admin-token')||'';
 document.getElementById('token').addEventListener('input',e=>sessionStorage.setItem('v2-admin-token',e.target.value));
 async function display(url,opts={}){try{const r=await fetch(url,{...opts,headers:{...headers(),...(opts.headers||{})}});out.textContent=JSON.stringify(await r.json(),null,2)}catch(e){out.textContent='Request failed'}}
-function sourceProbe(){out.textContent='Testing source (up to 30 seconds)...';display('/api/v2/source-probe',{method:'POST'})}\nfunction testOne(){out.textContent='กำลังอ่านข้อมูล 1 คน โดยไม่ส่ง LINE...';display('/api/v2/test-one',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({employee_no:document.getElementById('diag-emp').value.trim()})})}\nfunction testBatch(){out.textContent='Testing three scans; please wait...';display('/api/v2/test-batch',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({department:document.getElementById('test-dept').value,shift:document.getElementById('test-shift').value})})}\nlet runId=sessionStorage.getItem('v2-run-id')||'',pollTimer=null;
+function sourceProbe(){out.textContent='กำลังตรวจการเชื่อมต่อเว็บต้นทาง โดยไม่ส่ง LINE...';display('/api/v2/source-probe',{method:'POST'})}\nfunction testOne(){out.textContent='กำลังอ่านข้อมูล 1 คน โดยไม่ส่ง LINE...';display('/api/v2/test-one',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({employee_no:document.getElementById('diag-emp').value.trim()})})}\nfunction testBatch(){out.textContent='Testing three scans; please wait...';display('/api/v2/test-batch',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({department:document.getElementById('test-dept').value,shift:document.getElementById('test-shift').value})})}\nlet runId=sessionStorage.getItem('v2-run-id')||'',pollTimer=null;
 function showJob(j){
  if(j.job_id){runId=j.job_id;sessionStorage.setItem('v2-run-id',runId)}
  const total=j.total||0,scan=j.scan_progress||{};
@@ -148,23 +148,7 @@ async function loadMissing(){
    }
    out.textContent='ยังไม่มีผลตรวจที่พร้อมใช้: '+(j.message||j.error||r.status);return
   }
-  const lines=['🚨 Attendance — ผู้ยังไม่สแกน',
-   'วันที่: '+j.work_date,'กะ: '+j.shift+' | ทุกแผนก',
-   'Total HC: '+j.total,'Present: '+j.scanned,
-   'No Scan: '+j.no_scan,'Query Error: '+j.query_errors,
-   'ตรวจไม่ครบ: '+j.unverified,'','รายชื่อผู้ยังไม่สแกน:'];
-  const grouped={};
-  for(const e of j.employees){(grouped[e.department]??=[]).push(e)}
-  const departments=Object.keys(grouped).sort();
-  lines.push('สรุปแยกแผนก:');
-  for(const d of departments)lines.push(d+': '+grouped[d].length+' คน');
-  for(const d of departments){
-   lines.push('','['+d+'] — '+grouped[d].length+' คน');
-   for(const e of grouped[d].sort((a,b)=>a.employee_no.localeCompare(b.employee_no)))lines.push('• '+e.employee_no+' - '+e.name);
-  }
-  if(!j.employees.length)lines.push('ไม่พบรายชื่อผู้ยังไม่สแกน');
-  lines.push('','ข้อมูลล่าสุด query เมื่อ : '+(j.last_query_display||'ไม่พบเวลาจบการตรวจ'));
-  out.textContent=lines.join(String.fromCharCode(10));
+  out.textContent=j.line_message||'ยังไม่มีรายงานที่ยืนยันได้';
  }catch(e){out.textContent='โหลดสรุปไม่สำเร็จ: '+e.message}
 }\nfunction sendLine(){if(!confirm('Send the latest completed no-scan list to the configured LINE recipient?'))return;display('/api/v2/send-line',{method:'POST'})}
 async function uploadRoster(){
@@ -471,14 +455,22 @@ def test_batch():
         from collector_v2 import query_employee
         from collections import Counter
         outcomes=[]
+        from time import sleep
+        stop_reason=None
         for emp in employees:
+            if outcomes:
+                sleep(5)
             try:
                 outcome=query_employee(emp,shift)
                 outcomes.append(outcome.get("status","QUERY_ERROR"))
+                if outcome.get("reason") in ("SOURCE_ACCESS_OR_RATE_LIMIT","SOURCE_HTTP_ERROR"):
+                    stop_reason=outcome["reason"]
+                    break
             except Exception:
                 app.logger.exception("Batch diagnostic query failed")
                 outcomes.append("QUERY_ERROR")
         return jsonify(department=dept,shift=shift,tested=len(outcomes),
+                       requested=len(employees),stopped_reason=stop_reason,
                        counts=dict(Counter(outcomes)),safe_to_mark_missing=False,
                        note="Read-only diagnostic; no attendance runs or missing records saved.")
     except Exception:
@@ -660,7 +652,10 @@ def _format_no_scan_message(report):
     if report["shift"]=="N":
         date_label+=" → "+(day+timedelta(days=1)).strftime("%d/%m/%Y")
     incomplete=report["query_errors"]+report["unverified"]
-    lines=["⚠️ Attendance — รายงานตรวจไม่ครบ" if incomplete else "🚨 Attendance — ผู้ยังไม่สแกน",
+    verified=report["scanned"]+report["no_scan"]
+    title=("⚠️ Attendance — ตรวจสอบข้อมูลไม่ได้" if incomplete and not verified else
+           "⚠️ Attendance — รายงานตรวจไม่ครบ" if incomplete else "🚨 Attendance — ผู้ยังไม่สแกน")
+    lines=[title,
            "วันที่: "+date_label,
            "กะ: "+report["shift"]+" | ทุกแผนก",
            "",
@@ -676,11 +671,18 @@ def _format_no_scan_message(report):
     lines += [dept+": "+str(count)+" คน" for dept,count in report["department_counts"].items()]
     lines.append("")
     lines.append("รายชื่อผู้ยังไม่สแกน:")
+    if not report["department_counts"] and incomplete:
+        lines.append("ยังไม่มีรายชื่อที่ยืนยันได้")
     for dept,count in report["department_counts"].items():
         lines.append("["+dept+"] — "+str(count)+" คน")
         lines += ["• "+r["employee_no"]+" - "+r["name"] for r in report["employees"] if r["department"]==dept]
     if not report["employees"]:
-        lines.append("ไม่พบรายชื่อผู้ยังไม่สแกน")
+        if incomplete and not verified:
+            lines.append("ไม่สามารถยืนยันสถานะการสแกนของพนักงานได้")
+        elif incomplete:
+            lines.append("ไม่พบผู้ยังไม่สแกนในกลุ่มที่ตรวจสำเร็จเท่านั้น")
+        else:
+            lines.append("ไม่พบรายชื่อผู้ยังไม่สแกน")
     lines.extend(["", "ข้อมูลล่าสุด query เมื่อ : "+_format_query_completed_at(report.get("last_query_at"))])
     return "\n".join(lines)
 
@@ -810,19 +812,7 @@ def send_line():
     if not token or not recipient:
         return jsonify(error="line_not_configured",
                        required=["LINE_CHANNEL_ACCESS_TOKEN","LINE_TO_ID"]),409
-    lines=["Attendance — No scan detected",
-           f"{report['department']} / {report['shift']} / {report['work_date']}",
-           f"Total: {report['total']} | Scanned: {report['scanned']} | No scan: {report['no_scan']}",
-           f"Unverified: {report['unverified']} | Query errors: {report['query_errors']}"]
-    lines.append('สรุปแยกแผนก:')
-    lines += [f'{dept}: {count} คน' for dept,count in report['department_counts'].items()]
-    for dept,count in report['department_counts'].items():
-        lines.append(f'[{dept}] — {count} คน')
-        lines += ['• '+r['employee_no']+' - '+r['name'] for r in report['employees'] if r['department']==dept]
-    lines.append("No scan is not confirmed absence; check leave records.")
-    lines.append("")
-    lines.append("ข้อมูลล่าสุด query เมื่อ : "+_format_query_completed_at(report.get("last_query_at")))
-    message="\n".join(lines)
+    message=_format_no_scan_message(report)
     if len(message)>4800:
         return jsonify(error="line_message_too_long"),409
     payload=json.dumps({"to":recipient,"messages":[{"type":"text","text":message}]}).encode()
