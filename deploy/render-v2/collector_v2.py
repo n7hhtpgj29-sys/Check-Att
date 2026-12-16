@@ -4,7 +4,7 @@ SOURCE = "https://webapp.calcomp.co.th/att/"
 def probe_source():
     from playwright.sync_api import sync_playwright
     with sync_playwright() as p:
-        browser = p.chromium.launch(headless=False,args=[
+        browser = p.chromium.launch(headless=True,args=[
             "--no-sandbox","--disable-dev-shm-usage","--disable-blink-features=AutomationControlled"
         ])
         try:
@@ -14,6 +14,7 @@ def probe_source():
                 user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36"
             )
             ctx.add_init_script("Object.defineProperty(navigator,'webdriver',{get:()=>undefined});")
+            ctx.route("**/*",lambda route:route.abort() if route.request.resource_type in ("image","font","media") else route.continue_())
             page=ctx.new_page()
             response=page.goto(SOURCE,wait_until="domcontentloaded",timeout=30000)
             status=response.status if response else None
@@ -43,7 +44,7 @@ def query_employee(employee_no, shift="D", work_date=None):
     now=datetime.now(ZoneInfo("Asia/Bangkok"))
     wd=datetime.strptime(work_date,"%Y-%m-%d").date() if work_date else now.date()
     with sync_playwright() as p:
-        browser=p.chromium.launch(headless=False,args=[
+        browser=p.chromium.launch(headless=True,args=[
             "--no-sandbox","--disable-dev-shm-usage",
             "--disable-blink-features=AutomationControlled"])
         try:
