@@ -1060,17 +1060,23 @@ def webhook_status():
         with connect() as conn:
             with conn.cursor() as cur:
                 ensure_outbox(cur)
-                cur.execute("""SELECT job_key,shift,work_date,state,attempts,last_error,
-                                      created_at,delivered_at
-                               FROM attendance_v2.webhook_outbox
-                               ORDER BY created_at DESC LIMIT 5""")
+                _ensure_delivery_claims(cur)
+                cur.execute("""SELECT o.job_key,o.shift,o.work_date,o.state,o.attempts,o.last_error,
+                                      o.created_at,o.delivered_at,c.state,c.sent_at
+                               FROM attendance_v2.webhook_outbox o
+                               LEFT JOIN attendance_v2.line_delivery_claims c
+                                 ON c.job_key=('V2:RUN:' || split_part(o.job_key,':',5))
+                               ORDER BY o.created_at DESC LIMIT 5""")
                 rows=cur.fetchall()
         return jsonify(configured=enabled,mode="completion_webhook",
+                       note="Webhook accepted is not LINE delivery. LINE sent requires a successful acknowledgement from Make.",
                        pending=[{"job_id":r[0],"shift":r[1],
                                  "work_date":str(r[2]),"state":r[3],
                                  "attempts":r[4],"last_error":r[5],
                                  "created_at":r[6].isoformat(),
-                                 "delivered_at":r[7].isoformat() if r[7] else None}
+                                 "delivered_at":r[7].isoformat() if r[7] else None,
+                                 "line_state":r[8] or "not_acknowledged",
+                                 "line_sent_at":r[9].isoformat() if r[9] else None}
                                 for r in rows])
     except Exception:
         app.logger.exception("V2 Make webhook status read failed")
