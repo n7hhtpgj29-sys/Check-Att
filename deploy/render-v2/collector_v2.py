@@ -1,6 +1,19 @@
 """Read-only diagnostic using the same browser setup and landing URL as Production."""
 SOURCE = "https://webapp.calcomp.co.th/att/"
 
+
+def launch_standard_browser(playwright):
+    """Use an ordinary Playwright browser; do not conceal automation."""
+    return playwright.chromium.launch(headless=True, args=["--disable-dev-shm-usage"])
+
+
+def standard_context(browser):
+    """Use the browser's own user agent and normal TLS verification."""
+    return browser.new_context(
+        locale="en-US", timezone_id="Asia/Bangkok",
+        viewport={"width": 1280, "height": 900},
+    )
+
 def probe_source():
     from playwright.sync_api import sync_playwright
     from fast_collector import BROWSER_MUTEX
@@ -9,17 +22,9 @@ def probe_source():
                 "note":"An attendance scan is already using Chromium."}
     try:
         with sync_playwright() as p:
-            browser = p.chromium.launch(headless=True,args=[
-                "--no-sandbox","--disable-dev-shm-usage","--disable-blink-features=AutomationControlled"
-            ])
+            browser = launch_standard_browser(p)
             try:
-                ctx = browser.new_context(
-                    ignore_https_errors=True,viewport={"width":1280,"height":900},
-                    locale="en-US",timezone_id="Asia/Bangkok",
-                    user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36"
-                )
-                ctx.add_init_script("Object.defineProperty(navigator,'webdriver',{get:()=>undefined});")
-                ctx.route("**/*",lambda route:route.abort() if route.request.resource_type in ("image","font","media") else route.continue_())
+                ctx = standard_context(browser)
                 page=ctx.new_page()
                 response=page.goto(SOURCE,wait_until="domcontentloaded",timeout=30000)
                 status=response.status if response else None
@@ -75,17 +80,9 @@ def query_employee(employee_no, shift="D", work_date=None):
                 "note":"Another scan is already using the browser; no LINE sent."}
     try:
         with sync_playwright() as p:
-            browser=p.chromium.launch(headless=True,args=[
-                "--no-sandbox","--disable-dev-shm-usage",
-                "--disable-blink-features=AutomationControlled"])
+            browser = launch_standard_browser(p)
             try:
-                ctx=browser.new_context(ignore_https_errors=True,viewport={
-                    "width":1280,"height":900},locale="en-US",timezone_id="Asia/Bangkok",
-                    user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-                               "AppleWebKit/537.36 (KHTML, like Gecko) "
-                               "Chrome/140.0.0.0 Safari/537.36")
-                ctx.add_init_script(
-                    "Object.defineProperty(navigator,'webdriver',{get:()=>undefined});")
+                ctx = standard_context(browser)
                 page=ctx.new_page()
                 # Structural telemetry only. Never return response bodies, employee
                 # scan details, names, or the entered Employee No in diagnostics.
