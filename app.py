@@ -840,7 +840,7 @@ def line_report_preview():
  except Exception as exc:
   log('LINE report history unavailable: '+type(exc).__name__)
   return jsonify(ok=False,error='saved_history_unavailable',ready=False),503
- ready=counts['error']==0 and counts['unknown']==0
+ ready=now>=datetime.combine(day,dtime(8,30) if shift=='D' else dtime(20,30),BKK) and counts['error']==0 and counts['unknown']==0
  lines=['🚨 Attendance — ผู้ยังไม่สแกน' if ready else '⚠️ Attendance — ตรวจสอบข้อมูลไม่ครบ',
         'วันที่: '+day.strftime('%d/%m/%Y'),'กะ: '+shift+' | ทุกแผนก',
         'Total HC: '+str(len(current)),'Present: '+str(counts['present']),
@@ -849,7 +849,7 @@ def line_report_preview():
  if not ready:lines.append('ข้อมูลไม่ครบ ห้ามตีความผู้ที่ไม่พบข้อมูลว่าไม่มาทำงาน')
  for dept,employees in sorted(missing.items()):
   lines.append('['+dept+'] — '+str(len(employees))+' คน')
-  lines.extend('• '+e['employee_no']+' - '+e['full_name'] for e in employees)
+  lines.extend('• '+str(e['employee_no'])+' - '+str(e['full_name'] or '') for e in employees)
  lines.append('')
  lines.append('ข้อมูลล่าสุด Query เมื่อ : '+(max(query_times).strftime('%d/%b/%Y %H:%M:%S') if query_times else 'ไม่มีข้อมูล'))
  lines.append('ทะเบียน V2 ล่าสุด ณ '+now.strftime('%d/%b/%Y %H:%M:%S'))
@@ -857,6 +857,52 @@ def line_report_preview():
  return jsonify(ok=True,ready=ready,work_date=wd,shift=shift,total=len(current),counts=counts,
                 roster_total=len(roster),roster_matches_original=latest==original,
                 v2_only_assignments=len(latest-original),original_only_assignments=len(original-latest),
-                source='saved_history',line_message='\\n'.join(lines),line_sent=False,source_requested=False)
+                source='saved_history',line_message='\n'.join(lines),line_sent=False,source_requested=False)
+
+
+def line_report_automation_allowed():
+ return os.getenv('LINE_REPORT_AUTOMATION_ENABLED','0')=='1'
+
+@app.post('/api/line-report/claim')
+def line_report_claim():
+ """Make may claim a complete saved report once per date and shift.
+ No query, LINE call, or automatic activation is performed here.
+ """
+ if not line_report_auth():return jsonify(ok=False,error='unauthorized'),401
+ if not line_report_automation_allowed():return jsonify(ok=False,error='report_automation_disabled'),403
+ if request.headers.get('X-Report-Approved')!='yes':return jsonify(ok=False,error='approval_required'),403
+ response=line_report_preview()
+ if isinstance(response,tuple):return response
+ payload=response.get_json()
+ if not payload.get('ready'):return jsonify(ok=True,claimed=False,ready=False,reason='saved_results_incomplete_or_before_cutoff')
+ claim_id=uuid.uuid4().hex
+ with db() as conn:
+  conn.write_lock()
+  conn.execute("""CREATE TABLE IF NOT EXISTS line_report_claims(
+                  work_date TEXT NOT NULL,shift TEXT NOT NULL,claim_id TEXT NOT NULL,
+                  state TEXT NOT NULL,claimed_at TEXT NOT NULL,acknowledged_at TEXT,
+                  PRIMARY KEY(work_date,shift))""")
+  existing=conn.execute('SELECT state FROM line_report_claims WHERE work_date=? AND shift=?',(payload['work_date'],payload['shift'])).fetchone()
+  if existing:return jsonify(ok=True,claimed=False,ready=True,reason='already_claimed',state=existing['state'])
+  conn.execute('INSERT INTO line_report_claims(work_date,shift,claim_id,state,claimed_at) VALUES(?,?,?,?,?)',
+               (payload['work_date'],payload['shift'],claim_id,'claimed',bkk_now().isoformat(timespec='seconds')))
+ return jsonify(ok=True,claimed=True,ready=True,claim_id=claim_id,work_date=payload['work_date'],
+                shift=payload['shift'],line_message=payload['line_message'])
+
+@app.post('/api/line-report/ack')
+def line_report_ack():
+ """Record only an acknowledged LINE response; never re-open a claim."""
+ if not line_report_auth():return jsonify(ok=False,error='unauthorized'),401
+ if not line_report_automation_allowed():return jsonify(ok=False,error='report_automation_disabled'),403
+ x=request.get_json(silent=True) or {}
+ claim_id=clean(x.get('claim_id'))
+ if not re.fullmatch('[a-f0-9]{32}',claim_id) or x.get('line_success') is not True:return jsonify(ok=False,error='invalid_ack'),400
+ with db() as conn:
+  conn.write_lock()
+  row=conn.execute('SELECT state FROM line_report_claims WHERE claim_id=?',(claim_id,)).fetchone()
+  if not row:return jsonify(ok=False,error='claim_not_found'),404
+  if row['state']!='sent':
+   conn.execute("UPDATE line_report_claims SET state='sent',acknowledged_at=? WHERE claim_id=?",(bkk_now().isoformat(timespec='seconds'),claim_id))
+ return jsonify(ok=True,state='sent')
 
 if __name__=='__main__':app.run(host='0.0.0.0',port=int(os.getenv('PORT','5000')),debug=False,threaded=True)
