@@ -24,12 +24,31 @@ def probe_source():
                 response=page.goto(SOURCE,wait_until="domcontentloaded",timeout=30000)
                 status=response.status if response else None
                 title=page.title()[:120]
+                # Only allowlisted, non-credential response headers and generic
+                # error labels; never store raw page contents or cookies.
+                response_headers=response.headers if response else {}
+                safe_headers={k:response_headers[k][:160] for k in
+                              ("server","retry-after","content-type","date")
+                              if k in response_headers}
+                error_label=None
+                if status in (401,403,429,503):
+                    try:
+                        body=page.locator("body").inner_text(timeout=2000).lower()[:4096]
+                        for label in ("access denied","forbidden","too many requests",
+                                      "rate limit","service unavailable","request blocked"):
+                            if label in body:
+                                error_label=label
+                                break
+                    except Exception:
+                        pass
+                    error_label=error_label or "unspecified_source_error"
                 has_input=page.locator("input").count()>0
                 has_go=page.get_by_role("button",name="GO").count()>0
                 # New UI auto-searches after typing complete Employee No.; GO optional.
                 ready=status==200 and has_input
                 return {"source":"form_ready" if ready else "unavailable",
                         "http_status":status,"page_title":title,
+                        "response_headers":safe_headers,"error_label":error_label,
                         "has_input":has_input,"has_go_button":has_go,
                         "safe_to_mark_missing":False,
                         "note":"Read-only form test. No employee queried and no attendance records written."}
