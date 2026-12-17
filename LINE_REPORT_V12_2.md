@@ -1,26 +1,22 @@
-# V12.2 — saved attendance LINE report
+# V12.2.1 — LINE reports from V12 only
 
-This module does not change the V12.1.3 collector, employee master, query schedules, or scan history. It reads the current active V2 roster for every report; an employee missing from the original roster or with a changed department/shift remains unverified. A roster discrepancy is reported as counts, not silently corrected.
+The attendance collector, employee master, and scan history are unchanged. The report uses only the current active V12 employee roster and dated saved results in the same database. No V2 database, new collector, or additional hosting is required. Maintain the V12 employee master through the existing UI.
 
-## Deployment prerequisites
+## Preview
+Open /line-report. Use the existing Auto Query token for preview, or configure LINE_REPORT_TOKEN (minimum 24 characters) privately in Render. Confirm authorized use of saved attendance data, select D/N, and press Run Once (Preview). Review Total HC, Present, No Scan, Query Error and unknown counts. The report does not issue a source request. No Scan denotes no recorded check-in as of the saved query, not proof of absence.
 
-- Preserve the deployed V12.1.3 commit 52d44fd5e15b70bcee2bbabf73c8a52fda8d24e3 as rollback target.
-- Configure a private LINE_REPORT_TOKEN (minimum 24 characters) in Render. Do not commit or share tokens.
-- The old DATABASE_URL must have read access to attendance_v2.employees and attendance_v2.departments. If not, provision an authorized read-only connection using V2_ROSTER_DATABASE_URL. Do not copy database credentials into source code.
-- Confirm that the company authorizes reporting previously recorded employee data via the chosen LINE OA. This module must not be used to start a new query to the attendance site.
-- Leave LINE_REPORT_AUTOMATION_ENABLED unset/0 during validation.
-- Open /line-report with the report token, select D/N, and verify roster_total, roster_matches_original and assignment discrepancy counts via GET /api/line-report/preview?shift=D or N. Send X-Line-Report-Token and X-Report-Approved: yes. A discrepancy means the reporting roster is current V2, but the original master has not been changed.
-- Test saved scan classification, date and shift boundaries, and a partial roster before enabling any scheduled delivery.
+## Make (existing scenario)
+Do not activate until the company approves reporting saved attendance data to the designated LINE OA recipient. Disable the old V2 sending schedule before enabling this path. Configure LINE_REPORT_TOKEN (minimum 24 characters) and LINE_REPORT_AUTOMATION_ENABLED=1 privately in the original Render service. Never include a token in source code or chat. Existing Make LINE credentials and destination remain unchanged.
 
-## Make (existing scenario, not an extra scenario)
+Use the existing Make schedule, Bangkok time 08:30 D and 20:30 N. The existing authorized scan process must have completed and saved results before claiming; this reporting module does not initiate scans.
 
-Disable the existing V2 sending schedule before enabling this integration, to avoid duplicate reports across versions. After the above validation and approval, set LINE_REPORT_AUTOMATION_ENABLED=1.
+1. POST https://cc-attendance-iphone-pwa.onrender.com/api/line-report/claim?shift=D (or N).
+2. Headers: X-Line-Report-Token: <configured secret>; X-Report-Approved: yes.
+3. Filter: claimed=true AND ready=true.
+4. Existing LINE OA module: map line_message from step 1 into the message text. Keep the existing approved destination.
+5. After successful LINE API response, POST https://cc-attendance-iphone-pwa.onrender.com/api/line-report/ack with X-Line-Report-Token header, application/json body {"claim_id":"<claim_id from step 1>","line_success":true}.
 
-- Schedule: Bangkok 08:30 D / 20:30 N only.
-- POST /api/line-report/claim?shift=D (or N) with the two headers above.
-- Proceed only when claimed=true and ready=true. Send line_message using the existing LINE OA module.
-- After LINE returns success, POST /api/line-report/ack with JSON {"claim_id":"<claim id>","line_success":true} and X-Line-Report-Token.
-- A claim is never automatically reopened after a network error or uncertain send result. Verify delivery manually before any further action.
-- No source scan is triggered. If saved results are incomplete or before cutoff, the claim returns ready=false and does not send a report. The preview remains available for authorized manual review.
+A claim is unique by date and shift. No automatic reopening on uncertain delivery. An incomplete roster or pre-cutoff saved report is not eligible for automatic sending. Preview remains available for review. If the scheduled run finds data incomplete, review and use a manual Make Run once after the authorized saved results are complete; do not trigger a new source query through this report.
 
-No new hosting or database is needed if the original service can access the existing V2 database. Actual connectivity and roster counts have not been verified.
+## Rollback
+The prior V12.1.3 production commit is 52d44fd5e15b70bcee2bbabf73c8a52fda8d24e3. V12.2.1 does not delete employee data or scan history.
