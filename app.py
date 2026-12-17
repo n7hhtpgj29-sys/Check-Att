@@ -743,7 +743,9 @@ master_sync=register_master_sync(app,store,query_run_lock)
 LINE_REPORT_TOKEN=os.getenv('LINE_REPORT_TOKEN','').strip()
 
 def line_report_auth():
- return len(LINE_REPORT_TOKEN)>=24 and hmac.compare_digest(request.headers.get('X-Line-Report-Token',''),LINE_REPORT_TOKEN)
+ # Existing administrator token may preview only; automated sending requires a separate token.
+ token=LINE_REPORT_TOKEN or (AUTO_QUERY_TOKEN if request.endpoint=='line_report_preview' else '')
+ return len(token)>=24 and hmac.compare_digest(request.headers.get('X-Line-Report-Token',''),token)
 
 def report_roster():
  url=os.getenv('V2_ROSTER_DATABASE_URL','').strip() or DATABASE_URL
@@ -789,7 +791,7 @@ def line_report_page():
  return """<!doctype html><html lang="th"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
  <title>V12.2 — LINE Report</title><style>body{font:16px system-ui;max-width:700px;margin:30px auto;padding:16px;color:#17212b}input,select,button{padding:10px;margin:8px 0}pre{white-space:pre-wrap;background:#f2f5f8;padding:16px;border-radius:10px}</style>
  <h2>Attendance V12.2 — LINE Report</h2><p>ทะเบียนรายงานตรงกับ V2 ล่าสุด อ่านเฉพาะผลที่บันทึกแล้ว ไม่สั่งตรวจเว็บต้นทาง</p>
- <label>Report token <input type="password" id="token" autocomplete="off"></label><br>
+ <label>Report token (หรือ Auto Query token เดิมสำหรับ Preview) <input type="password" id="token" autocomplete="off"></label><br>
  <label>Shift <select id="shift"><option value="D">Day</option><option value="N">Night</option></select></label><br>
  <label><input type="checkbox" id="approved"> ยืนยันว่าได้รับอนุญาตให้นำข้อมูลที่บันทึกไว้มาใช้และรายงานภายใน</label><br>
  <button onclick="run()">Run Once (Preview)</button> <button onclick="copy()">Copy LINE Report</button>
@@ -800,7 +802,7 @@ def line_report_page():
   message='';const o=document.getElementById('result');
   if(!document.getElementById('approved').checked){o.textContent='ต้องยืนยันสิทธิ์ก่อน';return}
   try{const response=await fetch('/api/line-report/preview?shift='+document.getElementById('shift').value,{headers:{'X-Line-Report-Token':document.getElementById('token').value,'X-Report-Approved':'yes'},cache:'no-store'});
-  const data=await response.json();message=data.line_message||'';o.textContent=message||JSON.stringify(data,null,2);
+  const data=await response.json();message=data.line_message||'';o.textContent=message?message+'\\n\\nทะเบียน V2 ทั้งหมด: '+data.roster_total+'\\nเฉพาะใน V2 / ตำแหน่งต่างกัน: '+data.v2_only_assignments+'\\nเฉพาะในรุ่นเดิม: '+data.original_only_assignments:JSON.stringify(data,null,2);
   }catch(e){o.textContent='Request failed'}
  }
  async function copy(){if(message)await navigator.clipboard.writeText(message)}
@@ -904,5 +906,23 @@ def line_report_ack():
   if row['state']!='sent':
    conn.execute("UPDATE line_report_claims SET state='sent',acknowledged_at=? WHERE claim_id=?",(bkk_now().isoformat(timespec='seconds'),claim_id))
  return jsonify(ok=True,state='sent')
+
+
+def line_report_startup_check():
+ # One read-only database check. No employee identifiers or credentials logged.
+ try:
+  roster=report_roster()
+  with db() as conn:
+   original={(r['employee_code'],r['department'],r['shift']) for r in conn.execute('SELECT employee_code,department,shift FROM employees WHERE active=1')}
+  latest={(r['employee_no'],r['department'],r['shift']) for r in roster}
+  log('LINE_REPORT_READY v2_roster='+str(len(latest))+' original_roster='+str(len(original))+
+      ' v2_only='+str(len(latest-original))+' original_only='+str(len(original-latest))+
+      ' preview_auth='+str(len(LINE_REPORT_TOKEN or AUTO_QUERY_TOKEN)>=24)+
+      ' automation='+str(line_report_automation_allowed()))
+ except Exception as exc:
+  log('LINE_REPORT_NOT_READY '+type(exc).__name__)
+
+# Do not prevent the existing web application from starting if V2 roster access fails.
+threading.Thread(target=line_report_startup_check,daemon=True).start()
 
 if __name__=='__main__':app.run(host='0.0.0.0',port=int(os.getenv('PORT','5000')),debug=False,threaded=True)
