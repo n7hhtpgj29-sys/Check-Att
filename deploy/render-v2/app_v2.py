@@ -47,6 +47,7 @@ def home():
 <button type="button" onclick="copySavedSummary()">คัดลอกสรุป</button>
 <pre id="saved-attendance-output" aria-live="polite">เลือกไฟล์ Backup JSON และวันที่/กะด้านบน</pre>
 </div>
+<div style="border:1px solid #d5deef;border-radius:10px;padding:14px;margin:14px 0"><strong>ทดสอบ Version 17 Oct 2026 — Offline</strong><p style="font-size:13px">เปรียบเทียบตัวอ่านตารางเก่าด้วยข้อมูลจำลองเท่านั้น ไม่เรียกเว็บบริษัท ไม่ใช้ข้อมูลจริง ไม่ส่ง LINE และไม่เขียนฐานข้อมูล</p><button type="button" onclick="display('/api/v2/legacy-offline-test')">ทดสอบ Version 17 Oct (Offline)</button></div>
 <section id="run-panel" style="padding:16px;background:#eaf1fb;border-radius:10px;margin:12px 0"><strong id="run-status">Run status: idle</strong><div style="height:20px;background:#d2dbe9;border-radius:12px;overflow:hidden;margin-top:12px"><div id="run-bar" style="height:100%;width:0%;background:#2376d9;transition:width .4s"></div></div><p id="run-detail" style="margin:8px 0 0">0 / 0 (0%)</p></section><pre id="output">Enter V2_ADMIN_TOKEN to continue.</pre></main>
 <script>
 const out=document.getElementById('output');
@@ -490,6 +491,51 @@ def saved_attendance_preview():
         app.logger.exception("V2 saved attendance preview failed")
         return jsonify(error="preview_database_unavailable"),503
 
+
+@app.get("/api/v2/legacy-offline-test")
+@secure
+def legacy_offline_test():
+    """Exercise only October 17 table parsing logic with invented records.
+    No browser, external connection, database, or LINE side effects.
+    """
+    from datetime import timedelta, time as clock
+    day=datetime(2026,10,17).date()
+    emp="DEMO001"
+
+    def legacy_parse(rows, shift):
+        # Reproduce the historical four-column row parser and matching window.
+        found=[]
+        for values in rows:
+            if len(values)<4 or values[1].upper()!=emp.upper():
+                continue
+            try:
+                found.append(datetime.strptime(values[3],"%d/%m/%Y %H:%M:%S"))
+            except ValueError:
+                pass
+        if shift=="D":
+            matched=[x for x in found if x.date()==day and x.time()<clock(12)]
+        else:
+            matched=[x for x in found if datetime.combine(day,clock(16))<=x<datetime.combine(day+timedelta(days=1),clock(12))]
+        # Deliberately never infer missing attendance from fixture results.
+        return "SCAN_FOUND" if matched else "INCOMPLETE"
+
+    cases=[
+        ("legacy_four_columns_day",[["1",emp,"Demo","17/10/2026 07:45:00"]],"D","SCAN_FOUND"),
+        ("legacy_four_columns_night",[["1",emp,"Demo","17/10/2026 19:45:00"]],"N","SCAN_FOUND"),
+        ("modern_three_columns",[ [emp,"Demo","17/10/2026 07:45:00"] ],"D","INCOMPLETE"),
+        ("other_employee",[["1","DEMO002","Demo","17/10/2026 07:45:00"]],"D","INCOMPLETE"),
+        ("invalid_timestamp",[["1",emp,"Demo","invalid"]],"D","INCOMPLETE"),
+        ("empty_rows",[],"D","INCOMPLETE"),
+        ("previous_day",[["1",emp,"Demo","16/10/2026 07:45:00"]],"D","INCOMPLETE"),
+    ]
+    results=[]
+    for name,rows,shift,expected in cases:
+        actual=legacy_parse(rows,shift)
+        results.append({"case":name,"expected":expected,"actual":actual,"passed":actual==expected})
+    return jsonify(version="2026-10-17",reference_commit="f47cbf848ea7c8b51b0b8b347a8524360efb0b16",
+                   mode="synthetic_offline_parser_only",passed=sum(x["passed"] for x in results),
+                   total=len(results),results=results,source_requested=False,live_access_tested=False,
+                   safe_to_mark_missing=False,persisted=False,line_sent=False)
 
 @app.post("/api/v2/source-probe")
 @secure
