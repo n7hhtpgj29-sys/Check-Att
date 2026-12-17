@@ -38,6 +38,15 @@ def home():
 <button type="button" id="roster-import-btn" onclick="uploadRoster()">ตรวจสอบและนำเข้ารายชื่อ</button>
 <pre id="import-feedback" role="status" aria-live="polite" style="min-height:28px">กรุณาเลือกไฟล์ CSV</pre>
 </div>
+<div style="border:1px solid #d5deef;border-radius:10px;padding:14px;margin:14px 0">
+<strong>สรุปผลจาก Backup รุ่นเก่า (ทางสำรอง)</strong>
+<p style="font-size:13px">ใช้เฉพาะไฟล์ผลที่บันทึกไว้แล้วและได้รับอนุญาตให้นำมาใช้ ไม่สั่ง Query เว็บต้นทาง ไม่แก้ทะเบียน ไม่ส่ง LINE อัตโนมัติ</p>
+<input type="file" id="saved-attendance-file" accept=".json,application/json" style="width:100%">
+<p><label><input type="checkbox" id="saved-attendance-approved"> ยืนยันว่าได้รับอนุญาตให้นำผลตรวจนี้มาใช้ใน V2 และรายงานภายใน</label></p>
+<button type="button" onclick="previewSavedAttendance()">ตรวจสอบผลที่บันทึกไว้</button>
+<button type="button" onclick="copySavedSummary()">คัดลอกสรุป</button>
+<pre id="saved-attendance-output" aria-live="polite">เลือกไฟล์ Backup JSON และวันที่/กะด้านบน</pre>
+</div>
 <section id="run-panel" style="padding:16px;background:#eaf1fb;border-radius:10px;margin:12px 0"><strong id="run-status">Run status: idle</strong><div style="height:20px;background:#d2dbe9;border-radius:12px;overflow:hidden;margin-top:12px"><div id="run-bar" style="height:100%;width:0%;background:#2376d9;transition:width .4s"></div></div><p id="run-detail" style="margin:8px 0 0">0 / 0 (0%)</p></section><pre id="output">Enter V2_ADMIN_TOKEN to continue.</pre></main>
 <script>
 const out=document.getElementById('output');
@@ -45,6 +54,33 @@ function headers(){return {'X-Admin-Token':sessionStorage.getItem('v2-admin-toke
 document.getElementById('token').value=sessionStorage.getItem('v2-admin-token')||'';
 document.getElementById('token').addEventListener('input',e=>sessionStorage.setItem('v2-admin-token',e.target.value));
 async function display(url,opts={}){try{const r=await fetch(url,{...opts,headers:{...headers(),...(opts.headers||{})}});out.textContent=JSON.stringify(await r.json(),null,2)}catch(e){out.textContent='Request failed'}}
+let savedSummary='';
+async function previewSavedAttendance(){
+ const output=document.getElementById('saved-attendance-output');
+ savedSummary='';
+ if(!document.getElementById('saved-attendance-approved').checked){output.textContent='ต้องยืนยันสิทธิ์ก่อน';return}
+ const file=document.getElementById('saved-attendance-file').files[0];
+ const day=document.getElementById('work-date').value,shift=document.getElementById('test-shift').value;
+ if(!file||!day){output.textContent='กรุณาเลือกไฟล์และวันที่';return}
+ if(file.size>10*1024*1024){output.textContent='ไฟล์ใหญ่เกิน 10 MB';return}
+ output.textContent='กำลังตรวจผลที่บันทึกไว้...';
+ try{
+  const backup=JSON.parse(await file.text());
+  if(!backup||!Array.isArray(backup.attendance)||!Array.isArray(backup.employees)){output.textContent='ไม่ใช่ Backup ผล Attendance รุ่นเก่า';return}
+  const dayThai=day.split('-').reverse().join('/');
+  const employeeShifts=new Map(backup.employees.filter(x=>x&&typeof x==='object').map(x=>[String(x.employee_code||'').trim().toUpperCase(),String(x.shift||'').trim().toUpperCase()]));
+  const rows=backup.attendance.filter(x=>x&&typeof x==='object'&&['PRESENT'].includes(String(x.status||'').toUpperCase())&&[day,dayThai].includes(String(x.work_date||''))&&employeeShifts.get(String(x.employee_code||'').trim().toUpperCase())===shift).map(x=>({employee_no:String(x.employee_code||'').trim().toUpperCase(),scan_in:String(x.scan_in||'')}));
+  const resp=await fetch('/api/v2/saved-attendance-preview',{method:'POST',headers:{...headers(),'Content-Type':'application/json'},body:JSON.stringify({approved:true,work_date:day,shift,rows})});
+  const data=await resp.json();
+  if(!resp.ok){output.textContent='ตรวจไม่ได้: '+(data.error||resp.status);return}
+  savedSummary=data.line_message||'';
+  output.textContent=savedSummary;
+ }catch(e){output.textContent='อ่านไฟล์หรือสร้างสรุปไม่สำเร็จ'}
+}
+async function copySavedSummary(){
+ if(!savedSummary)return;
+ try{await navigator.clipboard.writeText(savedSummary)}catch(e){document.getElementById('saved-attendance-output').textContent=savedSummary}
+}
 function sourceProbe(){out.textContent='กำลังตรวจการเชื่อมต่อเว็บต้นทาง โดยไม่ส่ง LINE...';display('/api/v2/source-probe',{method:'POST'})}\nfunction testOne(){out.textContent='กำลังอ่านข้อมูล 1 คน โดยไม่ส่ง LINE...';display('/api/v2/test-one',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({employee_no:document.getElementById('diag-emp').value.trim()})})}\nfunction testBatch(){out.textContent='Testing three scans; please wait...';display('/api/v2/test-batch',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({department:document.getElementById('test-dept').value,shift:document.getElementById('test-shift').value})})}\nlet runId=sessionStorage.getItem('v2-run-id')||'',pollTimer=null;
 function showJob(j){
  if(j.job_id){runId=j.job_id;sessionStorage.setItem('v2-run-id',runId)}
@@ -385,6 +421,74 @@ def import_employees():
         app.logger.exception("V2 employee roster import failed")
         return jsonify(error="import_failed",
                        message="ไม่สามารถบันทึกข้อมูลได้ กรุณาตรวจสอบ Server log"),503
+
+
+@app.post("/api/v2/saved-attendance-preview")
+@secure
+def saved_attendance_preview():
+    """Preview authorized, previously saved positive scans only. No writes or source requests."""
+    from datetime import time as clock, timedelta
+    payload=request.get_json(silent=True)
+    if not isinstance(payload,dict) or payload.get("approved") is not True:
+        return jsonify(error="approval_required"),400
+    shift=payload.get("shift")
+    work_date=payload.get("work_date")
+    rows=payload.get("rows")
+    if shift not in ("D","N") or not isinstance(work_date,str) or not isinstance(rows,list) or len(rows)>5000:
+        return jsonify(error="invalid_input"),400
+    try:
+        day=datetime.strptime(work_date,"%Y-%m-%d").date()
+    except ValueError:
+        return jsonify(error="invalid_work_date"),400
+    now=datetime.now(BKK).replace(tzinfo=None)
+    if day>now.date():
+        return jsonify(error="future_work_date"),400
+    found=set()
+    for row in rows:
+        if not isinstance(row,dict):
+            continue
+        emp=row.get("employee_no")
+        stamp=row.get("scan_in")
+        if not isinstance(emp,str) or not re.fullmatch(r"[A-Z0-9-]{2,24}",emp) or not isinstance(stamp,str):
+            continue
+        try:
+            scan=datetime.strptime(stamp,"%d/%m/%Y %H:%M:%S")
+        except ValueError:
+            continue
+        if scan>now:
+            continue
+        if shift=="D":
+            valid=scan.date()==day and scan.time()<clock(12)
+        else:
+            valid=datetime.combine(day,clock(16))<=scan<datetime.combine(day+timedelta(days=1),clock(12))
+        if valid:
+            found.add(emp)
+    try:
+        with connect() as conn:
+            with conn.cursor() as cur:
+                cur.execute("SELECT employee_no FROM attendance_v2.employees WHERE active AND shift=%s",(shift,))
+                active={r[0].strip().upper() for r in cur.fetchall()}
+        present=len(active & found)
+        unknown=len(active)-present
+        label=day.strftime("%d/%m/%Y")
+        if shift=="N":
+            label+=" → "+(day+timedelta(days=1)).strftime("%d/%m/%Y")
+        message="\n".join([
+            "⚠️ Attendance — สรุปจากไฟล์ผลตรวจที่บันทึกไว้",
+            "วันที่: "+label,"กะ: "+shift+" | ทุกแผนก",
+            "Total HC: "+str(len(active)),
+            "Present (พบเวลาสแกนในไฟล์): "+str(present),
+            "No Scan: ยังไม่สามารถยืนยันได้",
+            "ตรวจไม่ครบ / ไม่ทราบสถานะ: "+str(unknown),
+            "ข้อมูลจากไฟล์สำรอง ไม่ใช่การ Query สด",
+            "ไม่ใช้ผลนี้ยืนยันการขาดงาน",
+        ])
+        return jsonify(total=len(active),present=present,unverified=unknown,
+                       safe_to_mark_missing=False,line_message=message,
+                       source="authorized_saved_backup",persisted=False,line_sent=False)
+    except Exception:
+        app.logger.exception("V2 saved attendance preview failed")
+        return jsonify(error="preview_database_unavailable"),503
 
 
 @app.post("/api/v2/source-probe")
