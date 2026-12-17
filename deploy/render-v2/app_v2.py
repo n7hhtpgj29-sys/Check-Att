@@ -476,7 +476,7 @@ def saved_attendance_preview():
         message="\n".join([
             "⚠️ Attendance — สรุปจากไฟล์ผลตรวจที่บันทึกไว้",
             "วันที่: "+label,"กะ: "+shift+" | ทุกแผนก",
-            "Total HC: "+str(len(active)),
+            "Total HC (ทะเบียน V2 ปัจจุบัน): "+str(len(active)),
             "Present (พบเวลาสแกนในไฟล์): "+str(present),
             "No Scan: ยังไม่สามารถยืนยันได้",
             "ตรวจไม่ครบ / ไม่ทราบสถานะ: "+str(unknown),
