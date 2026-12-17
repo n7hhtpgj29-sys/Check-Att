@@ -20,7 +20,7 @@ BASE=Path(__file__).resolve().parent
 DATA=Path(os.getenv('DATA_DIR',str(BASE/'data'))); DATA.mkdir(parents=True,exist_ok=True)
 DB=DATA/'attendance.db'
 TARGET='https://webapp.calcomp.co.th/att/'
-VERSION='12.2.0-line-report'
+VERSION='12.2.1-line-report-v12-only'
 BKK=ZoneInfo('Asia/Bangkok')
 DATABASE_URL=os.getenv('DATABASE_URL','').strip()
 AUTO_QUERY_TOKEN=os.getenv('AUTO_QUERY_TOKEN','').strip()
@@ -739,7 +739,7 @@ master_sync=register_master_sync(app,store,query_run_lock)
 
 
 # V12.2 report-only module: never starts or schedules an attendance query.
-# The report roster is the current V2 roster; the original collector roster is untouched.
+# The report roster and saved results both come from the V12 database.
 LINE_REPORT_TOKEN=os.getenv('LINE_REPORT_TOKEN','').strip()
 
 def line_report_auth():
@@ -747,20 +747,14 @@ def line_report_auth():
  token=LINE_REPORT_TOKEN or (AUTO_QUERY_TOKEN if request.endpoint=='line_report_preview' else '')
  return len(token)>=24 and hmac.compare_digest(request.headers.get('X-Line-Report-Token',''),token)
 
-def report_roster():
- url=os.getenv('V2_ROSTER_DATABASE_URL','').strip() or DATABASE_URL
- if not url or psycopg is None:raise RuntimeError('V2 roster database not configured')
- with psycopg.connect(url,connect_timeout=8,options='-c statement_timeout=10000',row_factory=dict_row) as conn:
-  with conn.cursor() as cur:
-   cur.execute('SET TRANSACTION READ ONLY')
-   cur.execute("""SELECT e.employee_no,e.full_name,d.code AS department,e.shift
-                  FROM attendance_v2.employees e
-                  JOIN attendance_v2.departments d ON d.id=e.department_id
-                  WHERE e.active ORDER BY d.code,e.employee_no""")
-   rows=[dict(x) for x in cur.fetchall()]
+def report_roster(conn):
+ # Use the V12 master exclusively. No connection to V2.
+ rows=[dict(r) for r in conn.execute("""SELECT e.employee_code AS employee_no,e.full_name,e.department,e.shift,e.updated_at
+     FROM employees e JOIN departments d ON d.code=e.department
+     WHERE e.active=1 AND d.active=1 ORDER BY e.department,e.employee_code""")]
  if not rows or any(r['shift'] not in ('D','N') or not r['employee_no'] or not r['department'] for r in rows):
-  raise ValueError('empty_or_invalid_v2_roster')
- if len({r['employee_no'] for r in rows})!=len(rows):raise ValueError('duplicate_v2_roster')
+  raise ValueError('empty_or_invalid_v12_roster')
+ if len({r['employee_no'] for r in rows})!=len(rows):raise ValueError('duplicate_v12_roster')
  return rows
 
 def report_timestamp(value):
@@ -790,7 +784,7 @@ def saved_report_state(record,day,shift,now):
 def line_report_page():
  return """<!doctype html><html lang="th"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
  <title>V12.2 — LINE Report</title><style>body{font:16px system-ui;max-width:700px;margin:30px auto;padding:16px;color:#17212b}input,select,button{padding:10px;margin:8px 0}pre{white-space:pre-wrap;background:#f2f5f8;padding:16px;border-radius:10px}</style>
- <h2>Attendance V12.2 — LINE Report</h2><p>ทะเบียนรายงานตรงกับ V2 ล่าสุด อ่านเฉพาะผลที่บันทึกแล้ว ไม่สั่งตรวจเว็บต้นทาง</p>
+ <h2>Attendance V12.2 — LINE Report</h2><p>ใช้ทะเบียนและผลตรวจที่บันทึกไว้ใน V12 เท่านั้น ไม่ต้องเชื่อม V2 และไม่สั่งตรวจเว็บต้นทาง</p>
  <label>Report token (หรือ Auto Query token เดิมสำหรับ Preview) <input type="password" id="token" autocomplete="off"></label><br>
  <label>Shift <select id="shift"><option value="D">Day</option><option value="N">Night</option></select></label><br>
  <label><input type="checkbox" id="approved"> ยืนยันว่าได้รับอนุญาตให้นำข้อมูลที่บันทึกไว้มาใช้และรายงานภายใน</label><br>
@@ -802,7 +796,7 @@ def line_report_page():
   message='';const o=document.getElementById('result');
   if(!document.getElementById('approved').checked){o.textContent='ต้องยืนยันสิทธิ์ก่อน';return}
   try{const response=await fetch('/api/line-report/preview?shift='+document.getElementById('shift').value,{headers:{'X-Line-Report-Token':document.getElementById('token').value,'X-Report-Approved':'yes'},cache:'no-store'});
-  const data=await response.json();message=data.line_message||'';o.textContent=message?message+'\\n\\nทะเบียน V2 ทั้งหมด: '+data.roster_total+'\\nเฉพาะใน V2 / ตำแหน่งต่างกัน: '+data.v2_only_assignments+'\\nเฉพาะในรุ่นเดิม: '+data.original_only_assignments:JSON.stringify(data,null,2);
+  const data=await response.json();message=data.line_message||'';o.textContent=message?message+'\\n\\nทะเบียน V12 ทั้งหมด: '+data.roster_total:JSON.stringify(data,null,2);
   }catch(e){o.textContent='Request failed'}
  }
  async function copy(){if(message)await navigator.clipboard.writeText(message)}
@@ -815,33 +809,29 @@ def line_report_preview():
  shift=request.args.get('shift','').upper()
  if shift not in ('D','N'):return jsonify(ok=False,error='invalid_shift'),400
  now=bkk_now();day=now.date();wd=day.isoformat()
- try:
-  roster=report_roster()
- except Exception as exc:
-  log('LINE report roster unavailable: '+type(exc).__name__)
-  return jsonify(ok=False,error='v2_roster_unavailable',ready=False),503
- current=[r for r in roster if r['shift']==shift]
- if not current:return jsonify(ok=False,error='empty_shift_roster',ready=False),409
  counts={'present':0,'no_scan':0,'error':0,'unknown':0}
  missing={};query_times=[]
  try:
   with db() as conn:
+   roster=report_roster(conn)
+   current=[r for r in roster if r['shift']==shift]
+   if not current:return jsonify(ok=False,error='empty_shift_roster',ready=False),409
    saved={}
    for dept in sorted({r['department'] for r in current}):
     for row in history.records(dept,wd,shift,conn) or []:
      saved[(dept,row['employee_code'])]=row
-   original={(r['employee_code'],r['department'],r['shift']) for r in conn.execute('SELECT employee_code,department,shift FROM employees WHERE active=1')}
-  latest={(r['employee_no'],r['department'],r['shift']) for r in roster}
-  for emp in current:
-   key=(emp['employee_no'],emp['department'],shift)
-   row=saved.get((emp['department'],emp['employee_no'])) if key in original else None
-   state,queried=saved_report_state(row,day,shift,now)
-   counts[state]+=1
-   if queried:query_times.append(queried)
-   if state=='no_scan':missing.setdefault(emp['department'],[]).append(emp)
+   for emp in current:
+    row=saved.get((emp['department'],emp['employee_no']))
+    # Reject saved results from an outdated employee assignment.
+    if row and (row.get('shift')!=shift or row.get('department')!=emp['department'] or str(row.get('updated_at') or '')!=str(emp.get('updated_at') or '')):
+     row=None
+    state,queried=saved_report_state(row,day,shift,now)
+    counts[state]+=1
+    if queried:query_times.append(queried)
+    if state=='no_scan':missing.setdefault(emp['department'],[]).append(emp)
  except Exception as exc:
   log('LINE report history unavailable: '+type(exc).__name__)
-  return jsonify(ok=False,error='saved_history_unavailable',ready=False),503
+  return jsonify(ok=False,error='v12_roster_or_history_unavailable',ready=False),503
  ready=now>=datetime.combine(day,dtime(8,30) if shift=='D' else dtime(20,30),BKK) and counts['error']==0 and counts['unknown']==0
  lines=['🚨 Attendance — ผู้ยังไม่สแกน' if ready else '⚠️ Attendance — ตรวจสอบข้อมูลไม่ครบ',
         'วันที่: '+day.strftime('%d/%m/%Y'),'กะ: '+shift+' | ทุกแผนก',
@@ -854,11 +844,10 @@ def line_report_preview():
   lines.extend('• '+str(e['employee_no'])+' - '+str(e['full_name'] or '') for e in employees)
  lines.append('')
  lines.append('ข้อมูลล่าสุด Query เมื่อ : '+(max(query_times).strftime('%d/%b/%Y %H:%M:%S') if query_times else 'ไม่มีข้อมูล'))
- lines.append('ทะเบียน V2 ล่าสุด ณ '+now.strftime('%d/%b/%Y %H:%M:%S'))
+ lines.append('ทะเบียน V12 ล่าสุด ณ '+now.strftime('%d/%b/%Y %H:%M:%S'))
  lines.append('รายงานจากผลที่บันทึกไว้ ไม่ใช่การ Query สด')
  return jsonify(ok=True,ready=ready,work_date=wd,shift=shift,total=len(current),counts=counts,
-                roster_total=len(roster),roster_matches_original=latest==original,
-                v2_only_assignments=len(latest-original),original_only_assignments=len(original-latest),
+                roster_total=len(roster),roster_source='v12',
                 source='saved_history',line_message='\n'.join(lines),line_sent=False,source_requested=False)
 
 
@@ -909,20 +898,19 @@ def line_report_ack():
 
 
 def line_report_startup_check():
- # One read-only database check. No employee identifiers or credentials logged.
+ # Read-only health check; aggregate counts only.
  try:
-  roster=report_roster()
   with db() as conn:
-   original={(r['employee_code'],r['department'],r['shift']) for r in conn.execute('SELECT employee_code,department,shift FROM employees WHERE active=1')}
-  latest={(r['employee_no'],r['department'],r['shift']) for r in roster}
-  log('LINE_REPORT_READY v2_roster='+str(len(latest))+' original_roster='+str(len(original))+
-      ' v2_only='+str(len(latest-original))+' original_only='+str(len(original-latest))+
+   roster=report_roster(conn)
+  log('LINE_REPORT_READY v12_roster='+str(len(roster))+
+      ' day='+str(sum(r['shift']=='D' for r in roster))+
+      ' night='+str(sum(r['shift']=='N' for r in roster))+
       ' preview_auth='+str(len(LINE_REPORT_TOKEN or AUTO_QUERY_TOKEN)>=24)+
       ' automation='+str(line_report_automation_allowed()))
  except Exception as exc:
   log('LINE_REPORT_NOT_READY '+type(exc).__name__)
 
-# Do not prevent the existing web application from starting if V2 roster access fails.
+# Do not prevent the existing web application from starting if the report check fails.
 threading.Thread(target=line_report_startup_check,daemon=True).start()
 
 if __name__=='__main__':app.run(host='0.0.0.0',port=int(os.getenv('PORT','5000')),debug=False,threaded=True)
