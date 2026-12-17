@@ -20,7 +20,7 @@ BASE=Path(__file__).resolve().parent
 DATA=Path(os.getenv('DATA_DIR',str(BASE/'data'))); DATA.mkdir(parents=True,exist_ok=True)
 DB=DATA/'attendance.db'
 TARGET='https://webapp.calcomp.co.th/att/'
-VERSION='12.1.3-thai-time-four-views'
+VERSION='12.2.0-line-report'
 BKK=ZoneInfo('Asia/Bangkok')
 DATABASE_URL=os.getenv('DATABASE_URL','').strip()
 AUTO_QUERY_TOKEN=os.getenv('AUTO_QUERY_TOKEN','').strip()
@@ -736,5 +736,193 @@ def import_all():
 
 from master_sync import register_master_sync
 master_sync=register_master_sync(app,store,query_run_lock)
+
+
+# V12.2 report-only module: never starts or schedules an attendance query.
+# The report roster is the current V2 roster; the original collector roster is untouched.
+LINE_REPORT_TOKEN=os.getenv('LINE_REPORT_TOKEN','').strip()
+
+def line_report_auth():
+ # Existing administrator token may preview only; automated sending requires a separate token.
+ token=LINE_REPORT_TOKEN or (AUTO_QUERY_TOKEN if request.endpoint=='line_report_preview' else '')
+ return len(token)>=24 and hmac.compare_digest(request.headers.get('X-Line-Report-Token',''),token)
+
+def report_roster():
+ url=os.getenv('V2_ROSTER_DATABASE_URL','').strip() or DATABASE_URL
+ if not url or psycopg is None:raise RuntimeError('V2 roster database not configured')
+ with psycopg.connect(url,connect_timeout=8,options='-c statement_timeout=10000',row_factory=dict_row) as conn:
+  with conn.cursor() as cur:
+   cur.execute('SET TRANSACTION READ ONLY')
+   cur.execute("""SELECT e.employee_no,e.full_name,d.code AS department,e.shift
+                  FROM attendance_v2.employees e
+                  JOIN attendance_v2.departments d ON d.id=e.department_id
+                  WHERE e.active ORDER BY d.code,e.employee_no""")
+   rows=[dict(x) for x in cur.fetchall()]
+ if not rows or any(r['shift'] not in ('D','N') or not r['employee_no'] or not r['department'] for r in rows):
+  raise ValueError('empty_or_invalid_v2_roster')
+ if len({r['employee_no'] for r in rows})!=len(rows):raise ValueError('duplicate_v2_roster')
+ return rows
+
+def report_timestamp(value):
+ try:
+  ts=datetime.fromisoformat(str(value).replace('Z','+00:00'))
+ except (ValueError,TypeError):
+  try:ts=datetime.strptime(str(value),'%d/%m/%Y %H:%M:%S')
+  except (ValueError,TypeError):return None
+ return ts.replace(tzinfo=BKK) if ts.tzinfo is None else ts.astimezone(BKK)
+
+def saved_report_state(record,day,shift,now):
+ if not record:return 'unknown',None
+ queried=report_timestamp(record.get('query_at'))
+ if not queried or queried.date()!=day or queried>now:return 'unknown',None
+ status=record.get('status')
+ cutoff=datetime.combine(day,dtime(8,30) if shift=='D' else dtime(20,30),BKK)
+ if status=='PRESENT':
+  scan=report_timestamp(record.get('scan_in'))
+  if scan and scan.date()==day and scan<=queried and (scan.time()<dtime(12) if shift=='D' else scan.time()>=dtime(16)):
+   return 'present',queried
+ if status=='NO SCAN TODAY' and queried>=cutoff and not record.get('scan_in'):
+  return 'no_scan',queried
+ if status=='QUERY UNAVAILABLE':return 'error',queried
+ return 'unknown',queried
+
+@app.get('/line-report')
+def line_report_page():
+ return """<!doctype html><html lang="th"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+ <title>V12.2 — LINE Report</title><style>body{font:16px system-ui;max-width:700px;margin:30px auto;padding:16px;color:#17212b}input,select,button{padding:10px;margin:8px 0}pre{white-space:pre-wrap;background:#f2f5f8;padding:16px;border-radius:10px}</style>
+ <h2>Attendance V12.2 — LINE Report</h2><p>ทะเบียนรายงานตรงกับ V2 ล่าสุด อ่านเฉพาะผลที่บันทึกแล้ว ไม่สั่งตรวจเว็บต้นทาง</p>
+ <label>Report token (หรือ Auto Query token เดิมสำหรับ Preview) <input type="password" id="token" autocomplete="off"></label><br>
+ <label>Shift <select id="shift"><option value="D">Day</option><option value="N">Night</option></select></label><br>
+ <label><input type="checkbox" id="approved"> ยืนยันว่าได้รับอนุญาตให้นำข้อมูลที่บันทึกไว้มาใช้และรายงานภายใน</label><br>
+ <button onclick="run()">Run Once (Preview)</button> <button onclick="copy()">Copy LINE Report</button>
+ <pre id="result">เลือกกะและระบุ Report token</pre>
+ <script>
+ let message='';
+ async function run(){
+  message='';const o=document.getElementById('result');
+  if(!document.getElementById('approved').checked){o.textContent='ต้องยืนยันสิทธิ์ก่อน';return}
+  try{const response=await fetch('/api/line-report/preview?shift='+document.getElementById('shift').value,{headers:{'X-Line-Report-Token':document.getElementById('token').value,'X-Report-Approved':'yes'},cache:'no-store'});
+  const data=await response.json();message=data.line_message||'';o.textContent=message?message+'\\n\\nทะเบียน V2 ทั้งหมด: '+data.roster_total+'\\nเฉพาะใน V2 / ตำแหน่งต่างกัน: '+data.v2_only_assignments+'\\nเฉพาะในรุ่นเดิม: '+data.original_only_assignments:JSON.stringify(data,null,2);
+  }catch(e){o.textContent='Request failed'}
+ }
+ async function copy(){if(message)await navigator.clipboard.writeText(message)}
+ </script></html>"""
+
+@app.get('/api/line-report/preview')
+def line_report_preview():
+ if not line_report_auth():return jsonify(ok=False,error='unauthorized_or_report_token_not_configured'),401
+ if request.headers.get('X-Report-Approved')!='yes':return jsonify(ok=False,error='approval_required'),403
+ shift=request.args.get('shift','').upper()
+ if shift not in ('D','N'):return jsonify(ok=False,error='invalid_shift'),400
+ now=bkk_now();day=now.date();wd=day.isoformat()
+ try:
+  roster=report_roster()
+ except Exception as exc:
+  log('LINE report roster unavailable: '+type(exc).__name__)
+  return jsonify(ok=False,error='v2_roster_unavailable',ready=False),503
+ current=[r for r in roster if r['shift']==shift]
+ if not current:return jsonify(ok=False,error='empty_shift_roster',ready=False),409
+ counts={'present':0,'no_scan':0,'error':0,'unknown':0}
+ missing={};query_times=[]
+ try:
+  with db() as conn:
+   saved={}
+   for dept in sorted({r['department'] for r in current}):
+    for row in history.records(dept,wd,shift,conn) or []:
+     saved[(dept,row['employee_code'])]=row
+   original={(r['employee_code'],r['department'],r['shift']) for r in conn.execute('SELECT employee_code,department,shift FROM employees WHERE active=1')}
+  latest={(r['employee_no'],r['department'],r['shift']) for r in roster}
+  for emp in current:
+   key=(emp['employee_no'],emp['department'],shift)
+   row=saved.get((emp['department'],emp['employee_no'])) if key in original else None
+   state,queried=saved_report_state(row,day,shift,now)
+   counts[state]+=1
+   if queried:query_times.append(queried)
+   if state=='no_scan':missing.setdefault(emp['department'],[]).append(emp)
+ except Exception as exc:
+  log('LINE report history unavailable: '+type(exc).__name__)
+  return jsonify(ok=False,error='saved_history_unavailable',ready=False),503
+ ready=now>=datetime.combine(day,dtime(8,30) if shift=='D' else dtime(20,30),BKK) and counts['error']==0 and counts['unknown']==0
+ lines=['🚨 Attendance — ผู้ยังไม่สแกน' if ready else '⚠️ Attendance — ตรวจสอบข้อมูลไม่ครบ',
+        'วันที่: '+day.strftime('%d/%m/%Y'),'กะ: '+shift+' | ทุกแผนก',
+        'Total HC: '+str(len(current)),'Present: '+str(counts['present']),
+        'No Scan (ผลตรวจที่บันทึกไว้): '+str(counts['no_scan']),
+        'Query Error: '+str(counts['error']),'ตรวจไม่ครบ: '+str(counts['unknown']),'']
+ if not ready:lines.append('ข้อมูลไม่ครบ ห้ามตีความผู้ที่ไม่พบข้อมูลว่าไม่มาทำงาน')
+ for dept,employees in sorted(missing.items()):
+  lines.append('['+dept+'] — '+str(len(employees))+' คน')
+  lines.extend('• '+str(e['employee_no'])+' - '+str(e['full_name'] or '') for e in employees)
+ lines.append('')
+ lines.append('ข้อมูลล่าสุด Query เมื่อ : '+(max(query_times).strftime('%d/%b/%Y %H:%M:%S') if query_times else 'ไม่มีข้อมูล'))
+ lines.append('ทะเบียน V2 ล่าสุด ณ '+now.strftime('%d/%b/%Y %H:%M:%S'))
+ lines.append('รายงานจากผลที่บันทึกไว้ ไม่ใช่การ Query สด')
+ return jsonify(ok=True,ready=ready,work_date=wd,shift=shift,total=len(current),counts=counts,
+                roster_total=len(roster),roster_matches_original=latest==original,
+                v2_only_assignments=len(latest-original),original_only_assignments=len(original-latest),
+                source='saved_history',line_message='\n'.join(lines),line_sent=False,source_requested=False)
+
+
+def line_report_automation_allowed():
+ return os.getenv('LINE_REPORT_AUTOMATION_ENABLED','0')=='1'
+
+@app.post('/api/line-report/claim')
+def line_report_claim():
+ """Make may claim a complete saved report once per date and shift.
+ No query, LINE call, or automatic activation is performed here.
+ """
+ if not line_report_auth():return jsonify(ok=False,error='unauthorized'),401
+ if not line_report_automation_allowed():return jsonify(ok=False,error='report_automation_disabled'),403
+ if request.headers.get('X-Report-Approved')!='yes':return jsonify(ok=False,error='approval_required'),403
+ response=line_report_preview()
+ if isinstance(response,tuple):return response
+ payload=response.get_json()
+ if not payload.get('ready'):return jsonify(ok=True,claimed=False,ready=False,reason='saved_results_incomplete_or_before_cutoff')
+ claim_id=uuid.uuid4().hex
+ with db() as conn:
+  conn.write_lock()
+  conn.execute("""CREATE TABLE IF NOT EXISTS line_report_claims(
+                  work_date TEXT NOT NULL,shift TEXT NOT NULL,claim_id TEXT NOT NULL,
+                  state TEXT NOT NULL,claimed_at TEXT NOT NULL,acknowledged_at TEXT,
+                  PRIMARY KEY(work_date,shift))""")
+  existing=conn.execute('SELECT state FROM line_report_claims WHERE work_date=? AND shift=?',(payload['work_date'],payload['shift'])).fetchone()
+  if existing:return jsonify(ok=True,claimed=False,ready=True,reason='already_claimed',state=existing['state'])
+  conn.execute('INSERT INTO line_report_claims(work_date,shift,claim_id,state,claimed_at) VALUES(?,?,?,?,?)',
+               (payload['work_date'],payload['shift'],claim_id,'claimed',bkk_now().isoformat(timespec='seconds')))
+ return jsonify(ok=True,claimed=True,ready=True,claim_id=claim_id,work_date=payload['work_date'],
+                shift=payload['shift'],line_message=payload['line_message'])
+
+@app.post('/api/line-report/ack')
+def line_report_ack():
+ """Record only an acknowledged LINE response; never re-open a claim."""
+ if not line_report_auth():return jsonify(ok=False,error='unauthorized'),401
+ if not line_report_automation_allowed():return jsonify(ok=False,error='report_automation_disabled'),403
+ x=request.get_json(silent=True) or {}
+ claim_id=clean(x.get('claim_id'))
+ if not re.fullmatch('[a-f0-9]{32}',claim_id) or x.get('line_success') is not True:return jsonify(ok=False,error='invalid_ack'),400
+ with db() as conn:
+  conn.write_lock()
+  row=conn.execute('SELECT state FROM line_report_claims WHERE claim_id=?',(claim_id,)).fetchone()
+  if not row:return jsonify(ok=False,error='claim_not_found'),404
+  if row['state']!='sent':
+   conn.execute("UPDATE line_report_claims SET state='sent',acknowledged_at=? WHERE claim_id=?",(bkk_now().isoformat(timespec='seconds'),claim_id))
+ return jsonify(ok=True,state='sent')
+
+
+def line_report_startup_check():
+ # One read-only database check. No employee identifiers or credentials logged.
+ try:
+  roster=report_roster()
+  with db() as conn:
+   original={(r['employee_code'],r['department'],r['shift']) for r in conn.execute('SELECT employee_code,department,shift FROM employees WHERE active=1')}
+  latest={(r['employee_no'],r['department'],r['shift']) for r in roster}
+  log('LINE_REPORT_READY v2_roster='+str(len(latest))+' original_roster='+str(len(original))+
+      ' v2_only='+str(len(latest-original))+' original_only='+str(len(original-latest))+
+      ' preview_auth='+str(len(LINE_REPORT_TOKEN or AUTO_QUERY_TOKEN)>=24)+
+      ' automation='+str(line_report_automation_allowed()))
+ except Exception as exc:
+  log('LINE_REPORT_NOT_READY '+type(exc).__name__)
+
+# Do not prevent the existing web application from starting if V2 roster access fails.
+threading.Thread(target=line_report_startup_check,daemon=True).start()
 
 if __name__=='__main__':app.run(host='0.0.0.0',port=int(os.getenv('PORT','5000')),debug=False,threaded=True)
