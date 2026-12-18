@@ -21,7 +21,9 @@ function syncFourButtons(active=[]){
  const busy=active.find(x=>x.department===dept()&&x.work_date===fourState.view?.work_date&&x.query_shift===fourState.view?.shift);
  $('qrun').disabled=!!busy||dept()==='ALL'||!fourState.known;
  $('qrun').textContent=busy?`🔄 ${busy.status.toUpperCase()} ${busy.done||0}/${busy.total||0}`:`🔄 Query ${fourLabel(fourState.mode)}`;
- $('qmissing').disabled=!!busy||dept()==='ALL'||!fourState.known;
+ const all=dept()==='ALL';
+ $('qmissing').disabled=!!fourState.submitting||!fourState.known||!!busy||(all&&active.some(x=>x.work_date===fourState.view?.work_date&&x.query_shift===fourState.view?.shift));
+ $('qmissing').textContent=all?'🔄 Recheck all missing':'🔄 Recheck missing';
 }
 async function loadFourDashboard(){
  const seq=++fourState.requestSeq,dep=dept(),mode=fourState.mode;
@@ -30,6 +32,7 @@ async function loadFourDashboard(){
  if(!resp.ok||!d.ok)throw new Error(d.error||'Unable to load attendance');
  if(seq!==fourState.requestSeq)return;
  fourState.view=d.view;fourState.views=d.views;fourState.known=d.roster_known;fourState.clockOffset=new Date(d.server_time).getTime()-Date.now();updateThaiClock();
+ d.departments=d.departments.filter(x=>x.code!=='MFG'||Number(x.employee_count)!==0);
  currentEmployees=d.employees||[];currentDepartments=d.departments||[];
  $('total').textContent=d.counts.TOTAL;$('present').textContent=d.counts.PRESENT;$('noscan').textContent=d.counts['NO SCAN TODAY'];$('error').textContent=d.counts['QUERY UNAVAILABLE'];
  $('last').textContent=d.last_query?'อัปเดตล่าสุด (ไทย): '+thaiTime(d.last_query):'ยังไม่ได้ Query วัน/กะนี้';
@@ -54,12 +57,41 @@ async function loadFourDashboard(){
  $('dept').innerHTML='<option value="ALL">🌐 ALL DEPARTMENTS</option>'+d.departments.map(x=>`<option value="${esc(x.code)}">🏢 ${esc(x.code)} (${x.employee_count})</option>`).join('');
  $('dept').value=d.departments.some(x=>x.code===dep)||dep==='ALL'?dep:(d.departments[0]?.code||'PE');
  $('deptoverview').classList.toggle('show',dept()==='ALL');
- $('deptchips').innerHTML=d.departments.filter(x=>x.code!=='MFG'||Number(x.employee_count)!==0).map(x=>`<button class="deptchip" data-four-dept="${esc(x.code)}"><b>${esc(x.code)}</b>${x.employee_count} employees (current master)</button>`).join('');
+ $('deptchips').innerHTML=d.departments.map(x=>`<button class="deptchip" data-four-dept="${esc(x.code)}"><b>${esc(x.code)}</b>${x.employee_count} employees (current master)</button>`).join('');
  $('deptchips').querySelectorAll('[data-four-dept]').forEach(b=>b.onclick=()=>selectDept(b.dataset.fourDept));
  updateBackupInfo();syncFourButtons(fourState.active);
 }
+async function recheckAllDepartments(){
+ if(fourState.submitting||!fourState.known||!fourState.view)return;
+ const mode=fourState.mode,work_date=fourState.view.work_date;
+ fourState.submitting=true;syncFourButtons(fourState.active);
+ try{
+  const res=await fetch('/api/dashboard?department=ALL&view='+encodeURIComponent(mode),{cache:'no-store'});
+  const data=await res.json();
+  if(!res.ok||!data.ok||!data.roster_known||data.view.work_date!==work_date||mode!==fourState.mode||dept()!=='ALL')
+   throw new Error('วัน กะ หรือรายชื่อเปลี่ยน กรุณาโหลดใหม่');
+  const targets=[...new Set(data.employees.filter(e=>e.status!=='PRESENT').map(e=>e.department))];
+  if(!targets.length)return toast('ทุกคนในกะนี้มีผลสแกนแล้ว');
+  if(targets.some(code=>!code||!data.departments.some(d=>d.code===code)))throw new Error('ตรวจสอบรหัสแผนกก่อนลองใหม่');
+  const failed=[];
+  for(const department of targets){
+   try{
+    const r=await fetch('/api/query',{method:'POST',headers:{'Content-Type':'application/json'},
+     body:JSON.stringify({department,mode,work_date,source:'MANUAL',missing_only:true})});
+    const result=await r.json();
+    if(!r.ok||!result.ok)throw new Error(result.error||'Query failed');
+   }catch(e){failed.push(department+' '+e.message);}
+  }
+  toast('รับงานตรวจซ้ำ '+(targets.length-failed.length)+' แผนก');
+  if(failed.length)alert('ส่งงานไม่สำเร็จ '+failed.join(', '));
+ }catch(e){alert(e.message);}
+ finally{fourState.submitting=false;syncFourButtons(fourState.active);refreshFourStatus();}
+}
 async function startFourQuery(payload={},silent=false){
- if(dept()==='ALL'){if(!silent)toast('เลือกหนึ่งแผนกก่อน Query');return;}
+ if(dept()==='ALL'){
+  if(payload.missing_only&&!silent)return recheckAllDepartments();
+  if(!silent)toast('เลือกหนึ่งแผนกก่อน Query');return;
+ }
  const mode=payload.mode||fourState.mode,v=fourState.views.find(x=>x.mode===mode);
  try{
   const r=await fetch('/api/query',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({department:dept(),mode,source:'MANUAL',work_date:v?.work_date,missing_only:!!payload.missing_only})}),d=await r.json();
