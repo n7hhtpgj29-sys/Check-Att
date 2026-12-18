@@ -151,12 +151,12 @@ def ensure_auto_schedule(dept):
   with _pg_conn() as c:
    with c.cursor() as cur:
     cur.execute("""INSERT INTO auto_schedules(department,enabled,weekdays,day1_time,day2_time,night1_time,night_final_time,updated_at)
-      VALUES(%s,TRUE,%s,%s,%s,%s,%s,NOW()) ON CONFLICT(department) DO NOTHING""",
+      VALUES(%s,FALSE,%s,%s,%s,%s,%s,NOW()) ON CONFLICT(department) DO NOTHING""",
       (d,DEFAULT_AUTO_SCHEDULE['weekdays'],DEFAULT_AUTO_SCHEDULE['day1_time'],DEFAULT_AUTO_SCHEDULE['day2_time'],DEFAULT_AUTO_SCHEDULE['night1_time'],DEFAULT_AUTO_SCHEDULE['night_final_time']))
   return
  with db() as c:
   c.execute("""INSERT OR IGNORE INTO auto_schedules(department,enabled,weekdays,day1_time,day2_time,night1_time,night_final_time,updated_at)
-    VALUES(?,?,?,?,?,?,?,?)""",(d,1,DEFAULT_AUTO_SCHEDULE['weekdays'],DEFAULT_AUTO_SCHEDULE['day1_time'],DEFAULT_AUTO_SCHEDULE['day2_time'],DEFAULT_AUTO_SCHEDULE['night1_time'],DEFAULT_AUTO_SCHEDULE['night_final_time'],now))
+    VALUES(?,?,?,?,?,?,?,?)""",(d,0,DEFAULT_AUTO_SCHEDULE['weekdays'],DEFAULT_AUTO_SCHEDULE['day1_time'],DEFAULT_AUTO_SCHEDULE['day2_time'],DEFAULT_AUTO_SCHEDULE['night1_time'],DEFAULT_AUTO_SCHEDULE['night_final_time'],now))
 
 def get_auto_schedule(dept):
  d=norm_dept(dept);ensure_auto_schedule(d)
@@ -279,6 +279,11 @@ history=ShiftHistory(store,clock=lambda:bkk_now())
 history.init()
 schedules=ThaiSchedules(store,clock=lambda:bkk_now(),grace=AUTO_GRACE_MINUTES)
 schedules.init()
+# Preserve rule times and history, disable legacy scheduling across departments.
+with db() as _c:
+ _c.execute('UPDATE schedule_profiles SET enabled=0 WHERE enabled<>0')
+ _c.execute('UPDATE auto_schedules SET enabled=FALSE WHERE enabled=TRUE')
+ log('Make-only scheduling: enabled profiles='+str(_c.execute('SELECT count(*) FROM schedule_profiles WHERE enabled<>0').fetchone()[0]))
 schedules.roster=history.roster
 jobs.update(history.previous_jobs())
 for _jid,_job in jobs.items():
@@ -474,7 +479,7 @@ def sw(): return send_from_directory(BASE/'static','sw.js',mimetype='application
 @app.get('/api/health')
 def health():
  store.ping()
- return jsonify(ok=True,version=VERSION,target=TARGET,headless=os.getenv('PLAYWRIGHT_HEADLESS','0')!='0',tz='Asia/Bangkok',utc_offset='+07:00',server_time=bkk_now().isoformat(timespec='seconds'),system_tz=os.getenv('TZ',''),four_views=list(MODES),history_from='12.1.3 upgrade; older unknown rosters are not inferred',started_at=STARTED_AT,query_busy=query_run_lock.locked(),schedule_store=schedule_store_kind(),data_store=store.kind,persistent_data=store.postgres,persistent_master=store.postgres,persistent_departments=store.postgres,persistent_schedule=store.postgres,auto_query_token_configured=bool(AUTO_QUERY_TOKEN),line_delivery_configured=bool(os.getenv('LINE_CHANNEL_ACCESS_TOKEN','').strip() and os.getenv('LINE_TARGET_ID','').strip()),line_delivery_enabled=os.getenv('LINE_REPORT_AUTOMATION_ENABLED','0')=='1',make_delivery_enabled=os.getenv('LINE_REPORT_MAKE_ENABLED','0')=='1',make_report_token_configured=len(os.getenv('LINE_REPORT_TOKEN','').strip())>=24)
+ return jsonify(ok=True,version=VERSION,target=TARGET,headless=os.getenv('PLAYWRIGHT_HEADLESS','0')!='0',tz='Asia/Bangkok',utc_offset='+07:00',server_time=bkk_now().isoformat(timespec='seconds'),system_tz=os.getenv('TZ',''),four_views=list(MODES),history_from='12.1.3 upgrade; older unknown rosters are not inferred',started_at=STARTED_AT,query_busy=query_run_lock.locked(),schedule_store=schedule_store_kind(),data_store=store.kind,persistent_data=store.postgres,persistent_master=store.postgres,persistent_departments=store.postgres,persistent_schedule=store.postgres,auto_query_token_configured=bool(AUTO_QUERY_TOKEN),line_delivery_configured=bool(os.getenv('LINE_CHANNEL_ACCESS_TOKEN','').strip() and os.getenv('LINE_TARGET_ID','').strip()),line_delivery_enabled=False,automatic_scheduler='make_only',make_delivery_enabled=os.getenv('LINE_REPORT_MAKE_ENABLED','0')=='1',make_report_token_configured=len(os.getenv('LINE_REPORT_TOKEN','').strip())>=24)
 @app.get('/')
 def home(): return render_template('index.html')
 
@@ -631,21 +636,12 @@ def auto_schedule_get():
 
 @app.post('/api/auto-schedule')
 def auto_schedule_save_api():
- x=request.get_json(silent=True) or {};dept=norm_dept(x.get('department'))
- if not dept or dept=='ALL':return jsonify(ok=False,error='Specific department required'),400
- try:
-  if not isinstance(x.get('slots'),list):return jsonify(ok=False,error='Refresh the page to V12.1.3 before changing schedules.'),409
-  schedules.save(dept,x)
-  return jsonify(ok=True,persistent=store.postgres,**schedules.diagnostics(dept))
- except ValueError as exc:return jsonify(ok=False,error=str(exc)),400
+ return jsonify(ok=False,error='Automatic schedules are managed by Make only'),409
 
 @app.post('/api/auto-query/tick')
 def auto_query_tick():
  if not auto_token_ok(request):return jsonify(ok=False,error='Auto Query token missing or invalid'),401
- history.capture_today()
- source=clean((request.get_json(silent=True) or {}).get('trigger'))
- tasks=schedules.due('GITHUB_SCHEDULE' if source=='schedule' else 'GITHUB_MANUAL' if source=='workflow_dispatch' else 'GITHUB_UNKNOWN')
- return jsonify(ok=True,now=bkk_now().isoformat(timespec='seconds'),timezone='Asia/Bangkok',tasks=tasks,grace_minutes=AUTO_GRACE_MINUTES)
+ return jsonify(ok=True,tasks=[],reason='make_only',timezone='Asia/Bangkok')
 
 @app.post('/api/auto-query/complete')
 def auto_query_complete():
@@ -665,9 +661,7 @@ def enqueue_query(x,fresh_after=None):
  source=clean(x.get('source')).upper() or 'MANUAL';task=None
  try:
   if source=='AUTO':
-   if not auto_token_ok(request):return jsonify(ok=False,error='Update the GitHub workflow: AUTO queries require the token header.'),401
-   task=schedules.claimed(dept,clean(x.get('slot_key')),clean(x.get('slot_date')))
-   v=resolve_view(task['mode'],datetime.fromisoformat(task['scheduled_at']))
+   return jsonify(ok=False,error='legacy_scheduler_disabled'),403
   else:
    source='MANUAL';v=resolve_view(x.get('mode'),now)
    if x.get('work_date') and x['work_date']!=v['work_date']:
@@ -893,7 +887,7 @@ def line_report_preview():
 
 
 def line_report_automation_allowed():
- return os.getenv('LINE_REPORT_AUTOMATION_ENABLED','0')=='1'
+ return False  # LINE delivery uses the Make webhook only
 
 @app.post('/api/line-report/claim')
 def line_report_claim():
