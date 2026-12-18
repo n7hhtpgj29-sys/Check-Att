@@ -1,10 +1,6 @@
 name: Attendance Auto Query V12.1.3
 
 on:
-  schedule:
-    # V11: schedule is maintained in the web app per Department.
-    # GitHub only wakes the server every 5 minutes and asks which tasks are due.
-    - cron: '*/5 * * * *'
   workflow_dispatch:
 
 concurrency:
@@ -13,6 +9,7 @@ concurrency:
 
 jobs:
   run-due-schedules:
+    if: ${{ false }} # Replaced by Make
     runs-on: ubuntu-latest
     timeout-minutes: 55
     env:
