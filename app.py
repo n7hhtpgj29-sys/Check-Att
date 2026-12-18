@@ -20,7 +20,7 @@ BASE=Path(__file__).resolve().parent
 DATA=Path(os.getenv('DATA_DIR',str(BASE/'data'))); DATA.mkdir(parents=True,exist_ok=True)
 DB=DATA/'attendance.db'
 TARGET='https://webapp.calcomp.co.th/att/'
-VERSION='12.2.2-line-report-no-browser-token'
+VERSION='12.2.3-make-line-report'
 BKK=ZoneInfo('Asia/Bangkok')
 DATABASE_URL=os.getenv('DATABASE_URL','').strip()
 AUTO_QUERY_TOKEN=os.getenv('AUTO_QUERY_TOKEN','').strip()
@@ -472,7 +472,7 @@ def sw(): return send_from_directory(BASE/'static','sw.js',mimetype='application
 @app.get('/api/health')
 def health():
  store.ping()
- return jsonify(ok=True,version=VERSION,target=TARGET,headless=os.getenv('PLAYWRIGHT_HEADLESS','0')!='0',tz='Asia/Bangkok',utc_offset='+07:00',server_time=bkk_now().isoformat(timespec='seconds'),system_tz=os.getenv('TZ',''),four_views=list(MODES),history_from='12.1.3 upgrade; older unknown rosters are not inferred',started_at=STARTED_AT,query_busy=query_run_lock.locked(),schedule_store=schedule_store_kind(),data_store=store.kind,persistent_data=store.postgres,persistent_master=store.postgres,persistent_departments=store.postgres,persistent_schedule=store.postgres,auto_query_token_configured=bool(AUTO_QUERY_TOKEN),line_delivery_configured=bool(os.getenv('LINE_CHANNEL_ACCESS_TOKEN','').strip() and os.getenv('LINE_TARGET_ID','').strip()),line_delivery_enabled=os.getenv('LINE_REPORT_AUTOMATION_ENABLED','0')=='1')
+ return jsonify(ok=True,version=VERSION,target=TARGET,headless=os.getenv('PLAYWRIGHT_HEADLESS','0')!='0',tz='Asia/Bangkok',utc_offset='+07:00',server_time=bkk_now().isoformat(timespec='seconds'),system_tz=os.getenv('TZ',''),four_views=list(MODES),history_from='12.1.3 upgrade; older unknown rosters are not inferred',started_at=STARTED_AT,query_busy=query_run_lock.locked(),schedule_store=schedule_store_kind(),data_store=store.kind,persistent_data=store.postgres,persistent_master=store.postgres,persistent_departments=store.postgres,persistent_schedule=store.postgres,auto_query_token_configured=bool(AUTO_QUERY_TOKEN),line_delivery_configured=bool(os.getenv('LINE_CHANNEL_ACCESS_TOKEN','').strip() and os.getenv('LINE_TARGET_ID','').strip()),line_delivery_enabled=os.getenv('LINE_REPORT_AUTOMATION_ENABLED','0')=='1',make_delivery_enabled=os.getenv('LINE_REPORT_MAKE_ENABLED','0')=='1',make_report_token_configured=len(os.getenv('LINE_REPORT_TOKEN','').strip())>=24)
 @app.get('/')
 def home(): return render_template('index.html')
 
@@ -784,12 +784,12 @@ def saved_report_state(record,day,shift,now):
 def line_report_page():
  # Same access as the existing V12 dashboard. No secret is embedded in the page.
  return """<!doctype html><html lang="th"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
- <title>V12.2.2 — LINE Report</title><style>body{font:16px system-ui;max-width:760px;margin:30px auto;padding:16px;color:#17212b}h2{margin-bottom:8px}a{color:#1463a3}label{display:block;margin:12px 0}select,button{font:inherit;padding:10px;margin:4px}button{cursor:pointer}button:disabled{opacity:.5}pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#f2f5f8;padding:16px;border-radius:10px}</style>
- <p><a href="/">← Attendance V12</a></p><h2>Attendance V12.2.2 — LINE Report</h2><p>อ่านผลตรวจที่บันทึกใน V12 ไม่สั่ง Query ใหม่ และไม่ต้องกรอก Token</p>
+ <title>V12.2.3 — LINE Report</title><style>body{font:16px system-ui;max-width:760px;margin:30px auto;padding:16px;color:#17212b}h2{margin-bottom:8px}a{color:#1463a3}label{display:block;margin:12px 0}select,button{font:inherit;padding:10px;margin:4px}button{cursor:pointer}button:disabled{opacity:.5}pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#f2f5f8;padding:16px;border-radius:10px}</style>
+ <p><a href="/">← Attendance V12</a></p><h2>Attendance V12.2.3 — LINE Report</h2><p>อ่านผลตรวจที่บันทึกใน V12 ไม่สั่ง Query ใหม่ และไม่ต้องกรอก Token</p>
  <label>ช่วงเวลา <select id="view"><option value="DAY">Today (Day)</option><option value="TONIGHT">Tonight (Night)</option><option value="LAST_NIGHT">Last Night</option><option value="LAST_DAY">Last Day</option></select></label>
  <label><input type="checkbox" id="approved"> ยืนยันว่าได้รับอนุญาตให้นำข้อมูลที่บันทึกไว้มาใช้และรายงานภายใน</label>
  <button id="preview" onclick="run()">Preview Report</button> <button id="copy" onclick="copy()" disabled>Copy LINE Report</button>
- <p><a href="https://github.com/n7hhtpgj29-sys/Check-Att/actions/workflows/attendance-line-report.yml" target="_blank" rel="noopener">Send LINE / Run workflow (GitHub)</a> — สำหรับผู้ดูแลที่มีสิทธิ์ใน GitHub เท่านั้น</p>
+ <p>ส่ง LINE ผ่าน Make โดยใช้ LINE Connection เดิม — <a href="https://www.make.com/en/login" target="_blank" rel="noopener">เปิด Make / Run once</a> สำหรับผู้ดูแล</p>
  <pre id="result" aria-live="polite">เลือกช่วงเวลาและกด Preview Report</pre>
  <script>
  let message='';
@@ -1043,6 +1043,78 @@ def line_report_deliver():
                (state,bkk_now().isoformat(timespec='seconds'),wd,key))
  log('LINE delivery slot='+key+' state='+state+' HTTP='+str(status))
  return jsonify(ok=state=='sent',sent=state=='sent',state=state,slot=key,work_date=wd,http_status=status)
+
+# Make reads one completed report per time slot and sends using its existing LINE connection.
+# Only a separate server-side report secret may claim/ack. No browser token or LINE secret is needed.
+def make_report_auth():
+ token=os.getenv('LINE_REPORT_TOKEN','').strip()
+ return len(token)>=24 and hmac.compare_digest(request.headers.get('X-Line-Report-Token',''),token)
+
+def make_report_enabled():
+ return os.getenv('LINE_REPORT_MAKE_ENABLED','0')=='1'
+
+@app.post('/api/line-report/make/claim')
+def make_report_claim():
+ if not make_report_auth():return jsonify(ok=False,error='unauthorized'),401
+ if not make_report_enabled():return jsonify(ok=False,error='make_delivery_disabled'),403
+ x=request.get_json(silent=True) or {}
+ selected_slot=clean(x.get('slot')) or 'auto'
+ if selected_slot not in ('auto',*REPORT_SLOTS):return jsonify(ok=False,error='invalid_slot'),400
+ now=bkk_now()
+ # Automatic Make runs consider all currently due windows, oldest first; at most one report per run.
+ candidates=[]
+ for key in REPORT_SLOTS:
+  if selected_slot not in ('auto',key):continue
+  selected=delivery_slot(now,key)
+  if selected:candidates.append(selected)
+ if not candidates:return jsonify(ok=True,claimed=False,ready=False,reason='outside_slot_window')
+ for due,key,shift,wd in sorted(candidates):
+  try:payload=delivery_payload(due,key,shift,wd,now)
+  except Exception as exc:
+   log('Make report unavailable '+type(exc).__name__)
+   return jsonify(ok=False,error='report_unavailable'),503
+  if not payload.get('ready'):continue
+  message=payload['line_message']
+  if len(message.encode('utf-16-le'))//2>5000:return jsonify(ok=False,error='line_message_too_long'),409
+  # Share the slot ledger with direct delivery so both mechanisms cannot duplicate a report.
+  with db() as conn:
+   conn.write_lock()
+   conn.execute("""CREATE TABLE IF NOT EXISTS line_delivery_slots(
+      work_date TEXT NOT NULL,slot TEXT NOT NULL,state TEXT NOT NULL,
+      retry_key TEXT NOT NULL,claimed_at TEXT NOT NULL,finished_at TEXT,
+      PRIMARY KEY(work_date,slot))""")
+   existing=conn.execute('SELECT state FROM line_delivery_slots WHERE work_date=? AND slot=?',(wd,key)).fetchone()
+   if existing:continue
+   claim_id=str(uuid.uuid4())
+   conn.execute('INSERT INTO line_delivery_slots(work_date,slot,state,retry_key,claimed_at) VALUES(?,?,?,?,?)',
+      (wd,key,'make_claimed',claim_id,now.isoformat(timespec='seconds')))
+  # Do not log employees or report content.
+  log('Make report claimed slot='+key+' work_date='+wd)
+  return jsonify(ok=True,claimed=True,ready=True,claim_id=claim_id,work_date=wd,shift=shift,slot=key,
+                 line_message=message,counts=payload['counts'],total=payload['total'])
+ return jsonify(ok=True,claimed=False,ready=False,reason='saved_results_incomplete_or_already_claimed')
+
+@app.post('/api/line-report/make/ack')
+def make_report_ack():
+ if not make_report_auth():return jsonify(ok=False,error='unauthorized'),401
+ if not make_report_enabled():return jsonify(ok=False,error='make_delivery_disabled'),403
+ x=request.get_json(silent=True) or {};claim_id=clean(x.get('claim_id'))
+ try:claim_id=str(uuid.UUID(claim_id))
+ except (ValueError,AttributeError):return jsonify(ok=False,error='invalid_claim_id'),400
+ if x.get('line_success') is not True:return jsonify(ok=False,error='LINE_success_required'),400
+ with db() as conn:
+  conn.write_lock()
+  conn.execute("""CREATE TABLE IF NOT EXISTS line_delivery_slots(
+     work_date TEXT NOT NULL,slot TEXT NOT NULL,state TEXT NOT NULL,
+     retry_key TEXT NOT NULL,claimed_at TEXT NOT NULL,finished_at TEXT,
+     PRIMARY KEY(work_date,slot))""")
+  row=conn.execute('SELECT state FROM line_delivery_slots WHERE retry_key=?',(claim_id,)).fetchone()
+  if not row or row['state'] not in ('make_claimed','make_sent'):
+   return jsonify(ok=False,error='claim_not_found'),404
+  if row['state']=='make_claimed':
+   conn.execute("UPDATE line_delivery_slots SET state='make_sent',finished_at=? WHERE retry_key=?",
+                (bkk_now().isoformat(timespec='seconds'),claim_id))
+ return jsonify(ok=True,state='make_sent')
 
 def line_report_startup_check():
  # Read-only health check; aggregate counts only.
