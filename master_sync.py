@@ -52,7 +52,7 @@ def dep(value):
 def parse_workbook(blob: bytes, filename: str, department: str, sheet_name: str = ''):
     """Application Excel reader; formulas are rejected instead of using stale caches."""
     from openpyxl import load_workbook  # Existing deployed application's dependency.
-    d = dep(department)
+    d = 'ALL' if text(department).upper()=='ALL' else dep(department)
     filename = PurePath(filename.replace('\\','/')).name[:200]
     if not filename.lower().endswith('.xlsx'):
         raise MasterSyncError('ใช้ไฟล์ .xlsx เท่านั้น')
@@ -71,7 +71,7 @@ def parse_workbook(blob: bytes, filename: str, department: str, sheet_name: str 
         raise MasterSyncError('อ่าน Excel ไม่ได้: ไฟล์ไม่ใช่ .xlsx ที่สมบูรณ์') from None
     try:
         sheets = wb.sheetnames
-        chosen = sheet_name or sheets[0]
+        chosen = sheet_name or ('Employees' if d=='ALL' and 'Employees' in sheets else sheets[0])
         if chosen not in sheets: raise MasterSyncError('ไม่พบชีตที่เลือก')
         ws = wb[chosen]
         if (ws.max_row or 0) > MAX_ROWS + 1 or (ws.max_column or 0) > 64:
@@ -93,13 +93,14 @@ def parse_workbook(blob: bytes, filename: str, department: str, sheet_name: str 
             matches = [i for i,h in enumerate(hs) if h in names]
             if len(matches)>1: raise MasterSyncError('หัวคอลัมน์ซ้ำ: '+key)
             if matches: idx[key] = matches[0]
-        required = ('employee_code',)+EDIT_FIELDS
+        required = ('employee_code','full_name','department','shift') if d=='ALL' else ('employee_code',)+EDIT_FIELDS
         missing = [k for k in required if k not in idx]
         if missing: raise MasterSyncError('ขาดหัวคอลัมน์: '+', '.join(missing))
         incoming = {}
         for line, cells in enumerate(ws.iter_rows(min_row=2), 2):
             values = {k:text(cells[i].value) if i<len(cells) else '' for k,i in idx.items()}
-            if not any(values.get(k) for k in required): continue
+            if not any(values.get(k) for k in idx): continue
+            for k in EDIT_FIELDS: values.setdefault(k,'')
             for key, i in idx.items():
                 if i<len(cells) and cells[i].data_type=='f':
                     raise MasterSyncError(f'แถว {line}: {key} เป็นสูตร กรุณา Paste values ก่อน')
@@ -112,18 +113,24 @@ def parse_workbook(blob: bytes, filename: str, department: str, sheet_name: str 
             if sh not in ('D','N'): raise MasterSyncError(f'แถว {line}: Shift ของ {code} ต้องเป็น D หรือ N')
             if any(len(values[k])>250 for k in EDIT_FIELDS):
                 raise MasterSyncError(f'แถว {line}: ข้อความยาวเกิน 250 ตัวอักษร')
-            if values.get('department') and values['department'].upper()!=d:
+            if d!='ALL' and values.get('department') and values['department'].upper()!=d:
                 raise MasterSyncError(f'แถว {line}: Department ในไฟล์ไม่ตรงกับ {d}')
             av = values.get('active','').lower()
             if av in ('','1','true','yes','y','active','on'): active=1
             elif av in ('0','false','no','n','inactive','off'): active=0
             else: raise MasterSyncError(f'แถว {line}: Active ใช้ YES/NO หรือ 1/0 หรือปล่อยว่าง')
+            dest=d
+            if d=='ALL':
+                try: dest=dep(re.sub(r'[ /]+','-',values['department'].upper()))
+                except MasterSyncError: raise MasterSyncError(f'แถว {line}: ตรวจสอบรหัสแผนกของ {code}')
             incoming[code] = dict(employee_code=code, full_name=values['full_name'],
-                department=d, location_support=values['location_support'], team_support=values['team_support'],
+                department=dest, location_support=values['location_support'], team_support=values['team_support'],
                 group_code=values['group_code'].upper(), shift=sh, active=active)
+            if d=='ALL': incoming[code]['blank_active']=not av
         if not incoming: raise MasterSyncError('ไฟล์ไม่มีรายชื่อ ไม่อนุญาตให้ล้างแผนกด้วยไฟล์ว่าง')
         m = re.match(r'^([A-Za-z][A-Za-z0-9-]{0,23})[ _-]+(?:STAFF|MASTER|EMPLOYEES?)\b',filename,re.I)
         hint = m.group(1).upper() if m else ''
+        if d=='ALL': hint=''
         warnings = []
         if len(sheets)>1: warnings.append(f'อ่านเฉพาะชีต {chosen}; ไม่รวมชีตอื่น')
         if hint and hint!=d: warnings.append(f'ชื่อไฟล์ดูเป็นแผนก {hint} แต่เลือก {d}: ตรวจสอบก่อนยืนยัน')
@@ -153,7 +160,8 @@ class MasterSync:
 
     def _plan(self, master, pack):
         d=pack['department']; existing={x['employee_code']:x for x in master['employees']}
-        if not any(x['code']==d and x['active'] for x in master['departments']):
+        bulk=d=='ALL'
+        if not bulk and not any(x['code']==d and x['active'] for x in master['departments']):
             raise MasterSyncError('ไม่พบแผนกที่เลือก กรุณาเพิ่ม Department ก่อน')
         changes=[]; counts=dict(add=0,update=0,reactivate=0,transfer=0,deactivate=0,unchanged=0,shift_change=0)
         def append(kind, old, new, reason, fields):
@@ -167,23 +175,38 @@ class MasterSync:
         incoming={r['employee_code']:r for r in pack['rows']}
         for code,new in incoming.items():
             old=existing.get(code)
+            if bulk and old:
+                for key in ('location_support','team_support','group_code'):
+                    if not new[key]: new[key]=old[key]
+                if new.get('blank_active'): new['active']=int(old['active'])
             fields=[k for k in EDIT_FIELDS+('active',) if old is not None and text(old.get(k))!=text(new.get(k))]
             if old and old['shift']!=new['shift']: counts['shift_change']+=1
             if not old: append('add',None,new,'เพิ่มรหัสใหม่',list(EDIT_FIELDS))
-            elif old['department']!=d: append('transfer',old,new,'ย้ายจาก '+old['department']+' → '+d,['department']+fields)
+            elif old['department']!=new['department']: append('transfer',old,new,'ย้ายจาก '+old['department']+' → '+new['department'],['department']+fields)
             elif int(old['active']) and not new['active']: append('deactivate',old,new,'Active=NO ในไฟล์',fields)
             elif not int(old['active']) and new['active']: append('reactivate',old,new,'เปิดใช้งานกลับ',fields)
             elif fields: append('update',old,new,'ปรับข้อมูลตามไฟล์',fields)
             else: counts['unchanged']+=1
         for old in master['employees']:
-            if old['department']==d and int(old['active']) and old['employee_code'] not in incoming:
+            if not bulk and old['department']==d and int(old['active']) and old['employee_code'] not in incoming:
                 append('deactivate',old,None,'ไม่อยู่ในไฟล์ล่าสุด', ['active'])
+        from collections import Counter
+        totals=Counter(r['department'] for r in incoming.values())
+        known={x['code']:int(x['active']) for x in master['departments']}
+        created=sorted(set(totals)-set(known))
+        warnings=list(pack['warnings'])
+        if bulk:
+            for code in totals:
+                if not known.get(code,1): raise MasterSyncError('แผนกปิดใช้งาน '+code)
+            warnings.append('จำนวนในไฟล์ • '+' · '.join(f'{k} {v}' for k,v in sorted(totals.items())))
+            if created: warnings.append('เพิ่มแผนกใหม่ '+', '.join(created))
+            warnings.append('คงคนเดิมที่ไม่มีในไฟล์ไว้ • ช่อง Active ว่างใช้ค่าเดิม คนใหม่เปิดใช้งาน')
         return dict(department=d, filename=pack['filename'],sheet=pack['sheet'],sheets=pack['sheets'],
-            warnings=pack['warnings'],filename_mismatch=pack['filename_mismatch'],
+            warnings=warnings,new_departments=created,filename_mismatch=pack['filename_mismatch'],
             filename_department=pack['filename_department'],file_rows=len(incoming),
-            active_before=sum(x['department']==d and int(x['active']) for x in master['employees']),
-            active_after=sum(r['active'] for r in incoming.values()),counts=counts,changes=changes,
-            affected_departments=sorted({d}|{x['from_department'] for x in changes if x['action']=='transfer'}))
+            active_before=sum((bulk or x['department']==d) and int(x['active']) for x in master['employees']),
+            active_after=sum(r['active'] for r in incoming.values())+sum(int(x["active"]) for k,x in existing.items() if bulk and k not in incoming),counts=counts,changes=changes,
+            affected_departments=sorted(set(totals)|{x['from_department'] for x in changes if x['action']=='transfer'}))
 
     def preview(self,blob,filename,department,sheet=''):
         pack=parse_workbook(blob,filename,department,sheet)
@@ -230,6 +253,8 @@ class MasterSync:
             oldmap={r['employee_code']:r for r in master['employees']}
             changed={r['employee_code'] for r in plan['changes']}
             now=timestamp(); invalidated=0
+            for code in plan['new_departments']:
+                c.execute('INSERT INTO departments(code,name,active,updated_at) VALUES(?,?,1,?)',(code,code,now))
             for r in pack['rows']:
                 if r['employee_code'] not in changed: continue
                 old=oldmap.get(r['employee_code'])
@@ -258,7 +283,7 @@ class MasterSync:
         return dict(ok=True,replayed=False,audit_id=audit_id,**summary)
 
     def history(self,department):
-        d=dep(department)
+        d = 'ALL' if text(department).upper()=='ALL' else dep(department)
         with self.store.tx() as c:
             rows=[dict(x) for x in c.execute('SELECT id,created_at,filename,summary_json FROM master_sync_audits '
                                            'WHERE department=? ORDER BY created_at DESC LIMIT 20',(d,))]

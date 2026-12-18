@@ -51,9 +51,9 @@
    <div class="ms-target">แผนก ${escape(target)} · Active ${d.active_before} → ${d.active_after} คน<br><span class="ms-note">เปลี่ยนกะ ${d.counts.shift_change} คน · ไฟล์ล่าสุดต้องมีรายชื่อครบทั้งกะ Day และ Night</span></div>
    <div class="ms-counts">${countHtml}</div>${groups||'<p>ข้อมูลตรงกับไฟล์อยู่แล้ว</p>'}
    <div class="ms-confirm"><b>ตรวจสอบก่อนยืนยัน</b>
-   <label><input type="checkbox" id="msComplete">ไฟล์นี้เป็นรายชื่อฉบับล่าสุดครบทั้งแผนก ${escape(target)} ไม่ใช่เฉพาะบางกะหรือบางทีม</label>
+   <label><input type="checkbox" id="msComplete">ตรวจสอบรายชื่อและแผนกแล้ว ${target==='ALL'?'(คงคนที่ไม่มีในไฟล์)':'ยืนยันว่าไฟล์ครบทั้งแผนก '+escape(target)}</label>
    ${d.counts.deactivate?`<label><input type="checkbox" id="msAckRemove">ยืนยันปิดใช้งาน ${d.counts.deactivate} คน: ไม่แสดงใน Dashboard / ไม่ Query รอบใหม่ แต่ไม่ลบประวัติทิ้ง</label>`:''}
-   ${d.counts.transfer?`<label><input type="checkbox" id="msAckTransfer">ยืนยันย้าย ${d.counts.transfer} คนจากแผนกเดิมเข้า ${escape(target)} เฉพาะรหัสในไฟล์นี้</label>`:''}
+   ${d.counts.transfer?`<label><input type="checkbox" id="msAckTransfer">ยืนยันย้าย ${d.counts.transfer} คนตามแผนกในไฟล์ เฉพาะรหัสในไฟล์นี้</label>`:''}
    ${d.filename_mismatch?`<label><input type="checkbox" id="msAckFilename">ตรวจแล้ว: ชื่อไฟล์ดูเป็น ${escape(d.filename_department)} แต่ตั้งใจใช้กับ ${escape(target)} จริง</label>`:''}
    <span>พิมพ์ <b>${escape(target)}</b> เพื่อยืนยันแผนก</span><input type="text" id="msDepartment" autocomplete="off" autocapitalize="characters" placeholder="${escape(target)}" aria-label="พิมพ์ชื่อแผนกเพื่อยืนยัน">
    <div class="ms-note">ระบบเก็บ Backup ก่อนบันทึก 20 รอบล่าสุด · กะ/Group/แผนกที่เปลี่ยนจะรอ Query ใหม่ ไม่ใช้ผล PRESENT ของกะเดิม</div></div>`;
@@ -95,13 +95,13 @@
   }finally{applying=false;$id('msClose').disabled=false;$id('msCancel').disabled=false;$id('msApply').textContent='ยืนยันอัปโหลดทับ';setEnabled();}
  };
  async function openFile(file,department){
-  if(!department||department==='ALL'){alert('เลือกแผนกเดียวก่อนอัปโหลด');return;}
+  if(!department){alert('เลือกแผนกเดียวก่อนอัปโหลด');return;}
   if(applying)return;
-  selectedFile=file;target=department;preview=null;$id('msTitle').textContent='อัปโหลดทับรายชื่อแผนก '+target;
-  $id('msSubtitle').textContent='Excel ล่าสุด = รายชื่อหลักของแผนกที่เลือก';$id('msApply').hidden=false;$id('msCancel').textContent='ยกเลิก';show();await loadPreview();
+  selectedFile=file;target=department;preview=null;$id('msTitle').textContent=target==='ALL'?'อัปโหลดรายชื่อทุกแผนก':'อัปโหลดทับรายชื่อแผนก '+target;
+  $id('msSubtitle').textContent=target==='ALL'?'รวมทุกแผนกตามคอลัมน์ department • ตรวจสอบก่อนบันทึก':'Excel ล่าสุด = รายชื่อหลักของแผนกที่เลือก';$id('msApply').hidden=false;$id('msCancel').textContent='ยกเลิก';show();await loadPreview();
  }
  async function openHistory(){
-  if(applying)return;target=dept();if(target==='ALL'){alert('เลือกแผนกก่อนดูประวัติ');return;}
+  if(applying)return;target=dept();
   preview=null;selectedFile=null;$id('msTitle').textContent='ประวัติอัปโหลด · '+target;$id('msSubtitle').textContent='Backup ก่อนอัปโหลด 20 รอบล่าสุดรวมทุกแผนก';
   $id('msApply').hidden=true;$id('msCancel').textContent='ปิด';$id('msBody').textContent='กำลังโหลด…';show();
   try{
@@ -115,7 +115,7 @@
  const picker=document.createElement('input');picker.type='file';picker.accept='.xlsx';picker.hidden=true;picker.id='masterSyncFile';
  picker.onchange=()=>{const f=picker.files?.[0];if(f)openFile(f,dept());picker.value='';};document.body.append(picker);
  const mobileUpload=document.createElement('button');mobileUpload.id='masterSyncChoose';mobileUpload.className='ms-mobile-upload';mobileUpload.textContent='📄 อัปโหลด Excel ล่าสุด';
- mobileUpload.onclick=()=>{if(dept()==='ALL')return alert('เลือกแผนกเดียวก่อนอัปโหลด');picker.click();};
+ mobileUpload.onclick=()=>{picker.click();};
  button.insertAdjacentElement('beforebegin',mobileUpload);
  window.MasterSyncUI={openFile,openHistory};
 })();
