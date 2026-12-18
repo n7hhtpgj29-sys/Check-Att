@@ -54,7 +54,7 @@ async function loadFourDashboard(){
  $('dept').innerHTML='<option value="ALL">🌐 ALL DEPARTMENTS</option>'+d.departments.map(x=>`<option value="${esc(x.code)}">🏢 ${esc(x.code)} (${x.employee_count})</option>`).join('');
  $('dept').value=d.departments.some(x=>x.code===dep)||dep==='ALL'?dep:(d.departments[0]?.code||'PE');
  $('deptoverview').classList.toggle('show',dept()==='ALL');
- $('deptchips').innerHTML=d.departments.map(x=>`<button class="deptchip" data-four-dept="${esc(x.code)}"><b>${esc(x.code)}</b>${x.employee_count} employees (current master)</button>`).join('');
+ $('deptchips').innerHTML=d.departments.filter(x=>x.code!=='MFG'||Number(x.employee_count)!==0).map(x=>`<button class="deptchip" data-four-dept="${esc(x.code)}"><b>${esc(x.code)}</b>${x.employee_count} employees (current master)</button>`).join('');
  $('deptchips').querySelectorAll('[data-four-dept]').forEach(b=>b.onclick=()=>selectDept(b.dataset.fourDept));
  updateBackupInfo();syncFourButtons(fourState.active);
 }
