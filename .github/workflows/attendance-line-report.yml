@@ -1,0 +1,70 @@
+name: Attendance V12 LINE Report
+
+on:
+  schedule:
+    - cron: '7,22,37,52 * * * *'
+  workflow_dispatch:
+    inputs:
+      slot:
+        description: "Report slot (latest due slot = auto)"
+        type: choice
+        options: [auto, day1, day2, night1, night_final]
+        default: auto
+        required: true
+
+permissions:
+  contents: read
+concurrency:
+  group: attendance-v12-line-delivery
+  cancel-in-progress: false
+
+jobs:
+  report:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    env:
+      BASE_URL: ${{ vars.ATTENDANCE_BASE_URL || 'https://cc-attendance-iphone-pwa.onrender.com' }}
+      AUTO_TOKEN: ${{ secrets.ATTENDANCE_AUTO_TOKEN }}
+      SLOT: ${{ inputs.slot || 'auto' }}
+    steps:
+      - name: Send a complete saved report (no attendance query)
+        shell: bash
+        run: |
+          python -u - <<'PY'
+          import json, os, time, urllib.request, urllib.error
+          from datetime import datetime
+          from zoneinfo import ZoneInfo
+
+          now=datetime.now(ZoneInfo('Asia/Bangkok'))
+          minute=now.hour*60+now.minute
+          slot_minutes={'day1':495,'day2':1080,'night1':1215,'night_final':360}
+          slot=os.environ.get('SLOT','auto')
+          eligible=[k for k,v in slot_minutes.items() if 0<=minute-v<180]
+          if not eligible or (slot!='auto' and slot not in eligible):
+              print('Outside report window');raise SystemExit(0)
+          token=os.environ.get('AUTO_TOKEN','').strip()
+          if not token:raise SystemExit('Missing existing ATTENDANCE_AUTO_TOKEN')
+          base=os.environ['BASE_URL'].rstrip('/')
+          for attempt in range(1,9):
+              try:
+                  req=urllib.request.Request(base+'/api/health',headers={'Accept':'application/json'})
+                  with urllib.request.urlopen(req,timeout=30) as r: health=json.load(r)
+                  if health.get('ok'):break
+              except Exception:pass
+              time.sleep(10)
+          else:raise SystemExit('V12 unavailable')
+          if not health.get('line_delivery_enabled') or not health.get('line_delivery_configured'):
+              print('LINE delivery disabled or not configured');raise SystemExit(0)
+          failed=False
+          for selected in (eligible if slot=='auto' else [slot]):
+              req=urllib.request.Request(base+'/api/line-report/deliver',
+                  data=json.dumps({'slot':selected}).encode('utf-8'),method='POST',
+                  headers={'Content-Type':'application/json','X-Auto-Query-Token':token})
+              try:
+                  with urllib.request.urlopen(req,timeout=90) as r: result=json.load(r)
+              except urllib.error.HTTPError as e:
+                  print('Report HTTP',e.code);failed=True;continue
+              print(json.dumps({k:result[k] for k in ('ok','sent','slot','state','reason','total','counts','http_status') if k in result}))
+              if not result.get('ok'):failed=True
+          if failed:raise SystemExit(1)
+          PY

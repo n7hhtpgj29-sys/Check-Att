@@ -1,22 +1,20 @@
-# V12.2.1 — LINE reports from V12 only
+# V12.2.2 LINE report
 
-The attendance collector, employee master, and scan history are unchanged. The report uses only the current active V12 employee roster and dated saved results in the same database. No V2 database, new collector, or additional hosting is required. Maintain the V12 employee master through the existing UI.
+The regular V12.1.3 attendance query, master database and auto-query workflow remain unchanged. The website preview uses the same existing V12 dashboard read API. No token is requested or exposed in the browser.
 
 ## Preview
-Open /line-report. Use the existing Auto Query token for preview, or configure LINE_REPORT_TOKEN (minimum 24 characters) privately in Render. Confirm authorized use of saved attendance data, select D/N, and press Run Once (Preview). Review Total HC, Present, No Scan, Query Error and unknown counts. The report does not issue a source request. No Scan denotes no recorded check-in as of the saved query, not proof of absence.
+Open /line-report, select a current/historical shift, confirm authorized internal use, click Preview Report, then Copy LINE Report. Query Error and unverified employees are not marked No Scan. Preview does not trigger scraping or a LINE send.
 
-## Make (existing scenario)
-Do not activate until the company approves reporting saved attendance data to the designated LINE OA recipient. Disable the old V2 sending schedule before enabling this path. Configure LINE_REPORT_TOKEN (minimum 24 characters) and LINE_REPORT_AUTOMATION_ENABLED=1 privately in the original Render service. Never include a token in source code or chat. Existing Make LINE credentials and destination remain unchanged.
+## Direct LINE delivery (disabled by default)
+The new separate Attendance V12 LINE Report workflow uses the existing GitHub secret ATTENDANCE_AUTO_TOKEN to authenticate to the V12 server. The public PWA has no login, so manual delivery uses the repository-authorized GitHub Run workflow page rather than an unauthenticated public send button.
 
-Use the existing Make schedule, Bangkok time 08:30 D and 20:30 N. The existing authorized scan process must have completed and saved results before claiming; this reporting module does not initiate scans.
+In the existing V12 Render service, configure securely in Environment:
+- LINE_CHANNEL_ACCESS_TOKEN: the existing approved OA channel access token.
+- LINE_TARGET_ID: the approved recipient user/group/room ID.
+- LINE_REPORT_AUTOMATION_ENABLED: 1, only after confirming the destination and disabling any duplicate Make sender.
 
-1. POST https://cc-attendance-iphone-pwa.onrender.com/api/line-report/claim?shift=D (or N).
-2. Headers: X-Line-Report-Token: <configured secret>; X-Report-Approved: yes.
-3. Filter: claimed=true AND ready=true.
-4. Existing LINE OA module: map line_message from step 1 into the message text. Keep the existing approved destination.
-5. After successful LINE API response, POST https://cc-attendance-iphone-pwa.onrender.com/api/line-report/ack with X-Line-Report-Token header, application/json body {"claim_id":"<claim_id from step 1>","line_success":true}.
+No secrets are committed. The LINE workflow does not start a query. It checks four Bangkok-time report windows beginning 06:00, 08:15, 18:00 and 20:15; checks approximately every 15 minutes, and sends only once per slot if all employees have valid stored results from that slot. Exact delivery time is not guaranteed; query completion, GitHub scheduling, Render uptime and LINE quota may delay or prevent delivery. Night final uses the previous night work date. If incomplete, the workflow may try in the next tick within 3 hours. Unknown/error is never no-scan. Only one message is sent; oversized reports are blocked.
 
-A claim is unique by date and shift. No automatic reopening on uncertain delivery. An incomplete roster or pre-cutoff saved report is not eligible for automatic sending. Preview remains available for review. If the scheduled run finds data incomplete, review and use a manual Make Run once after the authorized saved results are complete; do not trigger a new source query through this report.
+For manual delivery, open GitHub Actions -> Attendance V12 LINE Report -> Run workflow -> select a slot within its three-hour window. Delivery requires the server credentials and enable switch. A durable slot claim prevents duplicate sends. A rejected or uncertain send is not automatically reopened. Review that state and LINE receipt before any recovery.
 
-## Rollback
-The prior V12.1.3 production commit is 52d44fd5e15b70bcee2bbabf73c8a52fda8d24e3. V12.2.1 does not delete employee data or scan history.
+Legacy authenticated /api/line-report/preview, /claim and /ack remain available for existing Make integration; do not enable both sending paths. For rollback, prior stable V12.1.3 commit: 52d44fd5e15b70bcee2bbabf73c8a52fda8d24e3.

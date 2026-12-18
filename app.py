@@ -20,7 +20,7 @@ BASE=Path(__file__).resolve().parent
 DATA=Path(os.getenv('DATA_DIR',str(BASE/'data'))); DATA.mkdir(parents=True,exist_ok=True)
 DB=DATA/'attendance.db'
 TARGET='https://webapp.calcomp.co.th/att/'
-VERSION='12.2.1-line-report-v12-only'
+VERSION='12.2.2-line-report-no-browser-token'
 BKK=ZoneInfo('Asia/Bangkok')
 DATABASE_URL=os.getenv('DATABASE_URL','').strip()
 AUTO_QUERY_TOKEN=os.getenv('AUTO_QUERY_TOKEN','').strip()
@@ -472,7 +472,7 @@ def sw(): return send_from_directory(BASE/'static','sw.js',mimetype='application
 @app.get('/api/health')
 def health():
  store.ping()
- return jsonify(ok=True,version=VERSION,target=TARGET,headless=os.getenv('PLAYWRIGHT_HEADLESS','0')!='0',tz='Asia/Bangkok',utc_offset='+07:00',server_time=bkk_now().isoformat(timespec='seconds'),system_tz=os.getenv('TZ',''),four_views=list(MODES),history_from='12.1.3 upgrade; older unknown rosters are not inferred',started_at=STARTED_AT,query_busy=query_run_lock.locked(),schedule_store=schedule_store_kind(),data_store=store.kind,persistent_data=store.postgres,persistent_master=store.postgres,persistent_departments=store.postgres,persistent_schedule=store.postgres,auto_query_token_configured=bool(AUTO_QUERY_TOKEN))
+ return jsonify(ok=True,version=VERSION,target=TARGET,headless=os.getenv('PLAYWRIGHT_HEADLESS','0')!='0',tz='Asia/Bangkok',utc_offset='+07:00',server_time=bkk_now().isoformat(timespec='seconds'),system_tz=os.getenv('TZ',''),four_views=list(MODES),history_from='12.1.3 upgrade; older unknown rosters are not inferred',started_at=STARTED_AT,query_busy=query_run_lock.locked(),schedule_store=schedule_store_kind(),data_store=store.kind,persistent_data=store.postgres,persistent_master=store.postgres,persistent_departments=store.postgres,persistent_schedule=store.postgres,auto_query_token_configured=bool(AUTO_QUERY_TOKEN),line_delivery_configured=bool(os.getenv('LINE_CHANNEL_ACCESS_TOKEN','').strip() and os.getenv('LINE_TARGET_ID','').strip()),line_delivery_enabled=os.getenv('LINE_REPORT_AUTOMATION_ENABLED','0')=='1')
 @app.get('/')
 def home(): return render_template('index.html')
 
@@ -782,24 +782,59 @@ def saved_report_state(record,day,shift,now):
 
 @app.get('/line-report')
 def line_report_page():
+ # Same access as the existing V12 dashboard. No secret is embedded in the page.
  return """<!doctype html><html lang="th"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
- <title>V12.2 — LINE Report</title><style>body{font:16px system-ui;max-width:700px;margin:30px auto;padding:16px;color:#17212b}input,select,button{padding:10px;margin:8px 0}pre{white-space:pre-wrap;background:#f2f5f8;padding:16px;border-radius:10px}</style>
- <h2>Attendance V12.2 — LINE Report</h2><p>ใช้ทะเบียนและผลตรวจที่บันทึกไว้ใน V12 เท่านั้น ไม่ต้องเชื่อม V2 และไม่สั่งตรวจเว็บต้นทาง</p>
- <label>Report token (หรือ Auto Query token เดิมสำหรับ Preview) <input type="password" id="token" autocomplete="off"></label><br>
- <label>Shift <select id="shift"><option value="D">Day</option><option value="N">Night</option></select></label><br>
- <label><input type="checkbox" id="approved"> ยืนยันว่าได้รับอนุญาตให้นำข้อมูลที่บันทึกไว้มาใช้และรายงานภายใน</label><br>
- <button onclick="run()">Run Once (Preview)</button> <button onclick="copy()">Copy LINE Report</button>
- <pre id="result">เลือกกะและระบุ Report token</pre>
+ <title>V12.2.2 — LINE Report</title><style>body{font:16px system-ui;max-width:760px;margin:30px auto;padding:16px;color:#17212b}h2{margin-bottom:8px}a{color:#1463a3}label{display:block;margin:12px 0}select,button{font:inherit;padding:10px;margin:4px}button{cursor:pointer}button:disabled{opacity:.5}pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#f2f5f8;padding:16px;border-radius:10px}</style>
+ <p><a href="/">← Attendance V12</a></p><h2>Attendance V12.2.2 — LINE Report</h2><p>อ่านผลตรวจที่บันทึกใน V12 ไม่สั่ง Query ใหม่ และไม่ต้องกรอก Token</p>
+ <label>ช่วงเวลา <select id="view"><option value="DAY">Today (Day)</option><option value="TONIGHT">Tonight (Night)</option><option value="LAST_NIGHT">Last Night</option><option value="LAST_DAY">Last Day</option></select></label>
+ <label><input type="checkbox" id="approved"> ยืนยันว่าได้รับอนุญาตให้นำข้อมูลที่บันทึกไว้มาใช้และรายงานภายใน</label>
+ <button id="preview" onclick="run()">Preview Report</button> <button id="copy" onclick="copy()" disabled>Copy LINE Report</button>
+ <p><a href="https://github.com/n7hhtpgj29-sys/Check-Att/actions/workflows/attendance-line-report.yml" target="_blank" rel="noopener">Send LINE / Run workflow (GitHub)</a> — สำหรับผู้ดูแลที่มีสิทธิ์ใน GitHub เท่านั้น</p>
+ <pre id="result" aria-live="polite">เลือกช่วงเวลาและกด Preview Report</pre>
  <script>
  let message='';
+ const e=id=>document.getElementById(id);
+ const states={PRESENT:'present','NO SCAN TODAY':'no_scan','QUERY UNAVAILABLE':'error'};
+ const dateLabel=iso=>iso.split('-').reverse().join('/');
+ const stamp=value=>{const d=new Date(value);return Number.isFinite(d.getTime())?new Intl.DateTimeFormat('en-GB',{timeZone:'Asia/Bangkok',day:'2-digit',month:'short',year:'numeric',hour:'2-digit',minute:'2-digit',second:'2-digit',hourCycle:'h23'}).format(d):'ไม่มีข้อมูล'};
  async function run(){
-  message='';const o=document.getElementById('result');
-  if(!document.getElementById('approved').checked){o.textContent='ต้องยืนยันสิทธิ์ก่อน';return}
-  try{const response=await fetch('/api/line-report/preview?shift='+document.getElementById('shift').value,{headers:{'X-Line-Report-Token':document.getElementById('token').value,'X-Report-Approved':'yes'},cache:'no-store'});
-  const data=await response.json();message=data.line_message||'';o.textContent=message?message+'\\n\\nทะเบียน V12 ทั้งหมด: '+data.roster_total:JSON.stringify(data,null,2);
-  }catch(e){o.textContent='Request failed'}
+  message='';e('copy').disabled=true;
+  if(!e('approved').checked){e('result').textContent='ต้องยืนยันสิทธิ์ก่อน';return}
+  e('preview').disabled=true;e('result').textContent='กำลังอ่านข้อมูลที่บันทึกไว้...';
+  try{
+   const view=e('view').value;
+   const response=await fetch('/api/dashboard?department=ALL&view='+encodeURIComponent(view),{cache:'no-store'});
+   if(!response.ok)throw new Error('Dashboard HTTP '+response.status);
+   const data=await response.json();
+   if(!data.ok || !Array.isArray(data.employees)||!data.view)throw new Error('ข้อมูล V12 ไม่พร้อม');
+   const counts={present:0,no_scan:0,error:0,unknown:0}, missing={};let latest=0;
+   const cutoff=Date.parse(data.view.work_date+'T'+(data.view.shift==='D'?'08:15':'20:15')+':00+07:00');
+   for(const row of data.employees){
+    const queried=Date.parse(row.query_at||'');
+    let state=Number.isFinite(queried)?(states[row.status]||'unknown'):'unknown';
+    if(state==='no_scan'&&(queried<cutoff||row.scan_in))state='unknown';
+    if(state==='present'&&!row.scan_in)state='unknown';
+    counts[state]++;
+    if(Number.isFinite(queried))latest=Math.max(latest,queried);
+    if(state==='no_scan'){
+     const dept=String(row.department||'ไม่ระบุ');
+     (missing[dept]??=[]).push(String(row.employee_code||'')+' - '+String(row.full_name||''));
+    }
+   }
+   const ready=Date.parse(data.server_time)>=cutoff&&data.roster_known===true&&data.employees.length>0&&counts.error===0&&counts.unknown===0;
+   const lines=[ready?'Attendance — ผู้ยังไม่สแกน':'⚠️ Attendance — ตรวจสอบข้อมูลไม่ครบ',
+    'วันที่: '+dateLabel(data.view.work_date),'กะ: '+data.view.shift+' | ทุกแผนก',
+    'Total HC: '+data.employees.length,'Present: '+counts.present,'No Scan: '+counts.no_scan,'Query Error: '+counts.error,'ตรวจไม่ครบ: '+counts.unknown,''];
+   if(!ready)lines.push('ข้อมูลไม่ครบ ห้ามสรุปว่าไม่มาทำงาน');
+   if(data.missing_rosters?.length)lines.push('ไม่พบทะเบียนของ: '+data.missing_rosters.join(', '));
+   for(const dept of Object.keys(missing).sort()){lines.push('['+dept+'] — '+missing[dept].length+' คน',...missing[dept].sort().map(row=>'• '+row));}
+   lines.push('','ข้อมูลล่าสุด Query เมื่อ : '+(latest?stamp(latest):'ไม่มีข้อมูล'),'ไม่พบการสแกน ไม่ใช่หลักฐานยืนยันว่าขาดงาน','รายงานจากผลตรวจที่บันทึกไว้ ไม่ใช่การตรวจสด');
+   message=lines.join('\\n');e('result').textContent=message;e('copy').disabled=false;
+  }catch(err){e('result').textContent='ไม่สามารถอ่านข้อมูล: '+err.message}
+  finally{e('preview').disabled=false;}
  }
- async function copy(){if(message)await navigator.clipboard.writeText(message)}
+ async function copy(){if(!message)return;try{await navigator.clipboard.writeText(message);e('copy').textContent='Copied ✓';setTimeout(()=>e('copy').textContent='Copy LINE Report',1500)}catch(err){e('result').focus();alert('ไม่สามารถคัดลอกอัตโนมัติ กรุณาเลือกข้อความแล้ว Copy')}}
+ for(const id of ['view','approved'])e(id).addEventListener('change',()=>{message='';e('copy').disabled=true;e('result').textContent='กด Preview Report เพื่อสร้างรายงานใหม่'});
  </script></html>"""
 
 @app.get('/api/line-report/preview')
@@ -896,6 +931,118 @@ def line_report_ack():
    conn.execute("UPDATE line_report_claims SET state='sent',acknowledged_at=? WHERE claim_id=?",(bkk_now().isoformat(timespec='seconds'),claim_id))
  return jsonify(ok=True,state='sent')
 
+
+# Direct LINE delivery: server-to-server only using the existing Auto Query secret.
+# A separate workflow calls this endpoint; the original V12 Query workflow is unchanged.
+REPORT_SLOTS={'day1':('D',dtime(8,15),0),'day2':('D',dtime(18,0),0),
+              'night1':('N',dtime(20,15),0),'night_final':('N',dtime(6,0),-1)}
+
+def delivery_slot(now,requested='auto'):
+ candidates=[]
+ for key,(shift,clock,offset) in REPORT_SLOTS.items():
+  if requested not in ('auto',key):continue
+  due=datetime.combine(now.date(),clock,BKK)
+  if due<=now<due+timedelta(hours=3):
+   candidates.append((due,key,shift,(due.date()+timedelta(days=offset)).isoformat()))
+ return max(candidates) if candidates else None
+
+def delivery_payload(due,key,shift,wd,now):
+ counts={'present':0,'no_scan':0,'error':0,'unknown':0};missing={};times=[]
+ with db() as conn:
+  departments=[r['code'] for r in conn.execute('SELECT code FROM departments WHERE active=1 ORDER BY code')]
+  roster=[]
+  if wd==now.date().isoformat():
+   master=report_roster(conn)
+   roster=[{**r,'employee_code':r['employee_no']} for r in master if r['shift']==shift]
+  else:
+   # Historical night final must use the recorded roster, not today's assignments.
+   for dept in departments:
+    saved_roster=history.roster(dept,wd,shift,conn)
+    if saved_roster is None:return {'ready':False,'reason':'missing_historical_roster'}
+    roster.extend(saved_roster)
+  if not roster or len({r['employee_code'] for r in roster})!=len(roster):
+   return {'ready':False,'reason':'empty_or_duplicate_roster'}
+  saved={}
+  for dept in sorted({r['department'] for r in roster}):
+   for r in history.records(dept,wd,shift,conn) or []:saved[(dept,r['employee_code'])]=r
+  for e in roster:
+   row=saved.get((e['department'],e['employee_code']))
+   state='unknown'
+   if row and row.get('shift')==shift and str(row.get('updated_at') or '')==str(e.get('updated_at') or ''):
+    queried=report_timestamp(row.get('query_at'))
+    if queried and due<=queried<=now:
+     times.append(queried)
+     status=row.get('status')
+     if status=='PRESENT' and row.get('scan_in'):state='present'
+     elif status=='NO SCAN TODAY' and not row.get('scan_in'):state='no_scan'
+     elif status=='QUERY UNAVAILABLE':state='error'
+   counts[state]+=1
+   if state=='no_scan':missing.setdefault(e['department'],[]).append(e)
+ ready=counts['error']==counts['unknown']==0
+ result={'ready':ready,'counts':counts,'total':len(roster),'work_date':wd,'shift':shift,'slot':key}
+ if not ready:return result
+ lines=['Attendance — ผู้ยังไม่สแกน','วันที่: '+date.fromisoformat(wd).strftime('%d/%m/%Y'),
+        'กะ: '+shift+' | '+key+' | ทุกแผนก','Total HC: '+str(len(roster)),
+        'Present: '+str(counts['present']),'No Scan: '+str(counts['no_scan']),'']
+ for dept,people in sorted(missing.items()):
+  lines.append('['+dept+'] — '+str(len(people))+' คน')
+  lines.extend('• '+str(e['employee_code'])+' - '+str(e['full_name'] or '') for e in sorted(people,key=lambda p:p['employee_code']))
+ lines.extend(['','ข้อมูลล่าสุด Query เมื่อ : '+max(times).strftime('%d/%b/%Y %H:%M:%S'),
+               'ไม่พบการสแกน ไม่ใช่หลักฐานยืนยันว่าขาดงาน'])
+ result['line_message']='\n'.join(lines)
+ return result
+
+@app.post('/api/line-report/deliver')
+def line_report_deliver():
+ # Never allow anonymous website visitors to send LINE. GitHub Actions reuses the V12 machine token.
+ if not auto_token_ok(request):return jsonify(ok=False,error='unauthorized'),401
+ if not line_report_automation_allowed():return jsonify(ok=True,sent=False,reason='disabled')
+ token=os.environ.get('LINE_CHANNEL_ACCESS_TOKEN','').strip()
+ target=os.environ.get('LINE_TARGET_ID','').strip()
+ if not token or not re.fullmatch(r'[UCR][0-9a-fA-F]{32}',target):
+  return jsonify(ok=True,sent=False,reason='line_credentials_not_configured')
+ x=request.get_json(silent=True) or {};requested=clean(x.get('slot')) or 'auto'
+ if requested not in ('auto',*REPORT_SLOTS):return jsonify(ok=False,error='invalid_slot'),400
+ now=bkk_now();selected=delivery_slot(now,requested)
+ if not selected:return jsonify(ok=True,sent=False,reason='outside_slot_window')
+ due,key,shift,wd=selected
+ try:payload=delivery_payload(due,key,shift,wd,now)
+ except Exception as exc:
+  log('LINE delivery report unavailable '+type(exc).__name__)
+  return jsonify(ok=False,error='report_unavailable'),503
+ if not payload['ready']:return jsonify(ok=True,sent=False,reason='saved_results_incomplete',**payload)
+ msg=payload['line_message']
+ if len(msg.encode('utf-16-le'))//2>5000:return jsonify(ok=False,error='line_message_too_long'),409
+ # Persist an immutable, unique claim before network I/O. Never automatically reopen uncertain delivery.
+ with db() as conn:
+  conn.write_lock()
+  conn.execute("""CREATE TABLE IF NOT EXISTS line_delivery_slots(
+     work_date TEXT NOT NULL,slot TEXT NOT NULL,state TEXT NOT NULL,
+     retry_key TEXT NOT NULL,claimed_at TEXT NOT NULL,finished_at TEXT,
+     PRIMARY KEY(work_date,slot))""")
+  existing=conn.execute('SELECT state FROM line_delivery_slots WHERE work_date=? AND slot=?',(wd,key)).fetchone()
+  if existing:return jsonify(ok=True,sent=False,reason='already_claimed',state=existing['state'],slot=key)
+  retry_key=str(uuid.uuid4())
+  conn.execute('INSERT INTO line_delivery_slots(work_date,slot,state,retry_key,claimed_at) VALUES(?,?,?,?,?)',
+    (wd,key,'claimed',retry_key,now.isoformat(timespec='seconds')))
+ import urllib.request,urllib.error
+ body=json.dumps({'to':target,'messages':[{'type':'text','text':msg}]},ensure_ascii=False).encode('utf-8')
+ req=urllib.request.Request('https://api.line.me/v2/bot/message/push',data=body,method='POST',
+      headers={'Authorization':'Bearer '+token,'Content-Type':'application/json','X-Line-Retry-Key':retry_key})
+ state='uncertain';status=None
+ try:
+  with urllib.request.urlopen(req,timeout=20) as response:status=response.status
+  if status==200:state='sent'
+ except urllib.error.HTTPError as exc:
+  status=exc.code
+  if status==409 and exc.headers.get('x-line-accepted-request-id'):state='sent'
+  elif 400<=status<500:state='rejected'
+ except Exception as exc:log('LINE delivery uncertainty '+type(exc).__name__)
+ with db() as conn:
+  conn.execute('UPDATE line_delivery_slots SET state=?,finished_at=? WHERE work_date=? AND slot=?',
+               (state,bkk_now().isoformat(timespec='seconds'),wd,key))
+ log('LINE delivery slot='+key+' state='+state+' HTTP='+str(status))
+ return jsonify(ok=state=='sent',sent=state=='sent',state=state,slot=key,work_date=wd,http_status=status)
 
 def line_report_startup_check():
  # Read-only health check; aggregate counts only.
