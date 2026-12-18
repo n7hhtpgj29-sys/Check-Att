@@ -657,7 +657,7 @@ def auto_query_complete():
 def start():
  return enqueue_query(request.get_json(silent=True) or {})
 
-def enqueue_query(x):
+def enqueue_query(x,fresh_after=None):
  dept=norm_dept(x.get('department'));now=bkk_now()
  if not dept or dept=='ALL':return jsonify(ok=False,error='Select one department before Query'),400
  source=clean(x.get('source')).upper() or 'MANUAL';task=None
@@ -679,6 +679,7 @@ def enqueue_query(x):
    # Single process/thread-safe check + insert. Same full query covers missing-only too.
    for jid,existing in jobs.items():
     if existing.get('status') in ('queued','running') and (existing.get('department'),existing.get('work_date'),existing.get('query_shift'))==(dept,wd,query_shift):
+     if fresh_after and (report_timestamp(existing.get('created_at')) or datetime.min.replace(tzinfo=BKK))<fresh_after:continue
      if not existing.get('missing_only') or existing.get('missing_only')==missing_only:
       if task:schedules.attach(dept,task['slot_key'],task['slot_date'],jid)
       return jsonify(ok=True,job_id=jid,duplicate=True,department=dept,status=existing['status'])
@@ -1058,47 +1059,71 @@ def make_report_enabled():
  return os.getenv('LINE_REPORT_MAKE_ENABLED','0')=='1'
 
 def make_shift_window(now):
- for shift,mode,key,hour in [('D','DAY','day1',8),('N','TONIGHT','night1',20)]:
-  due=datetime.combine(now.date(),dtime(hour,30),BKK)
-  if due<=now<due+timedelta(hours=3):
-   return due,key,shift,now.date().isoformat(),mode
- return None
+ day=8<=now.hour<20
+ work=now.date()-timedelta(days=int(now.hour<8))
+ return (datetime.combine(work,dtime(8 if day else 20),BKK),
+         'day1' if day else 'night1','D' if day else 'N',work.isoformat(),
+         'DAY' if day else 'LAST_NIGHT' if now.hour<8 else 'TONIGHT')
+
+def batch_table(c):
+ c.execute('CREATE TABLE IF NOT EXISTS make_shift_batches(work_date TEXT,shift TEXT,job_ids TEXT NOT NULL,PRIMARY KEY(work_date,shift))')
+
+def batch_info(c,wd,shift):
+ row=c.execute('SELECT job_ids FROM make_shift_batches WHERE work_date=? AND shift=?',(wd,shift)).fetchone()
+ if not row:return {},[]
+ data=json.loads(row[0])
+ if isinstance(data,list):data={'ids':data}
+ states=[]
+ for jid in data.get('ids',[]):
+  saved=c.execute('SELECT payload_json FROM query_journal WHERE job_id=?',(jid,)).fetchone()
+  states.append(json.loads(saved[0]) if saved else {})
+ return data,states
 
 @app.post('/api/line-report/make/query')
 def make_shift_query():
  if not auto_token_ok(request):return jsonify(ok=False,error='unauthorized'),401
  if not make_report_enabled():return jsonify(ok=False,error='make_delivery_disabled'),403
- now=bkk_now();window=make_shift_window(now)
- if not window or now>=window[0]+timedelta(minutes=30):
-  return jsonify(ok=True,started=False,reason='outside_start_window')
- due,key,shift,wd,mode=window
+ now=bkk_now().replace(microsecond=0)
+ due,key,shift,wd,mode=make_shift_window(now)
  with db() as c:
   c.write_lock()
-  c.execute('CREATE TABLE IF NOT EXISTS make_shift_batches(work_date TEXT,shift TEXT,job_ids TEXT NOT NULL,PRIMARY KEY(work_date,shift))')
-  if c.execute('SELECT 1 FROM make_shift_batches WHERE work_date=? AND shift=?',(wd,shift)).fetchone():
-   return jsonify(ok=True,started=False,reason='already_started')
-  depts=sorted({r['department'] for r in report_roster(c) if r['shift']==shift})
+  batch_table(c)
+  data,states=batch_info(c,wd,shift)
+  stamp=report_timestamp(data.get('since'))
+  if (stamp and now-stamp<timedelta(seconds=60)) or any(j.get('status') in ('queued','running') for j in states):
+   return jsonify(ok=True,started=False,reason='already_started',work_date=wd,shift=shift)
+  if mode=='LAST_NIGHT':
+   depts=[]
+   for r in c.execute('SELECT code FROM departments WHERE active=1 ORDER BY code').fetchall():
+    rows=history.roster(r['code'],wd,shift,c)
+    if rows is None:return jsonify(ok=False,error='missing_historical_roster'),409
+    if rows:depts.append(r['code'])
+  else:
+   depts=sorted({r['department'] for r in report_roster(c) if r['shift']==shift})
   if not depts:return jsonify(ok=False,error='empty_roster'),409
-  c.execute('INSERT INTO make_shift_batches VALUES(?,?,?)',(wd,shift,'[]'))
+  pending=json.dumps(dict(since=now.isoformat(),ids=[]))
+  c.execute('INSERT INTO make_shift_batches(work_date,shift,job_ids) VALUES(?,?,?) ON CONFLICT(work_date,shift) DO UPDATE SET job_ids=excluded.job_ids',(wd,shift,pending))
  ids=[]
  for dept in depts:
-  response=app.make_response(enqueue_query(dict(department=dept,work_date=wd,mode=mode,trigger='MAKE_SHIFT')))
+  response=app.make_response(enqueue_query(dict(department=dept,work_date=wd,mode=mode,trigger='MAKE_SHIFT'),fresh_after=now))
   if response.status_code!=200:return jsonify(ok=False,error='queue_failed',department=dept),503
   ids.append(response.get_json()['job_id'])
  with db() as c:
-  c.execute('UPDATE make_shift_batches SET job_ids=? WHERE work_date=? AND shift=?',(json.dumps(ids),wd,shift))
+  c.execute('UPDATE make_shift_batches SET job_ids=? WHERE work_date=? AND shift=? AND job_ids=?',(json.dumps(dict(since=now.isoformat(),ids=ids)),wd,shift,pending))
  return jsonify(ok=True,started=True,department_count=len(ids),work_date=wd,shift=shift)
 
-def make_batch_done(wd,shift):
+def ready_batches(now):
+ result=[]
  with db() as c:
-  c.execute('CREATE TABLE IF NOT EXISTS make_shift_batches(work_date TEXT,shift TEXT,job_ids TEXT NOT NULL,PRIMARY KEY(work_date,shift))')
-  row=c.execute('SELECT job_ids FROM make_shift_batches WHERE work_date=? AND shift=?',(wd,shift)).fetchone()
-  ids=json.loads(row[0]) if row else []
-  if not ids:return False
-  for jid in ids:
-   saved=c.execute('SELECT payload_json FROM query_journal WHERE job_id=?',(jid,)).fetchone()
-   if not saved or json.loads(saved[0]).get('status')!='done':return False
- return True
+  batch_table(c)
+  current=make_shift_window(now)
+  for floor,key,shift,wd,mode in (current,make_shift_window(current[0]-timedelta(seconds=1))):
+   data,states=batch_info(c,wd,shift)
+   if not states or not all(j.get('status')=='done' for j in states):continue
+   since=report_timestamp(data.get('since') or states[0].get('created_at'))
+   if since and floor<=since<=now<since+timedelta(hours=3):
+    result.append((since,key,shift,wd))
+ return result
 
 @app.post('/api/line-report/make/claim')
 def make_report_claim():
@@ -1107,8 +1132,8 @@ def make_report_claim():
  x=request.get_json(silent=True) or {}
  selected_slot=clean(x.get('slot')) or 'auto'
  if selected_slot=='batch':
-  batch=make_shift_window(bkk_now())
-  if not batch or not make_batch_done(batch[3],batch[2]):
+  batches=ready_batches(bkk_now())
+  if not batches:
    return jsonify(ok=True,claimed=False,ready=False,reason='waiting_for_batch')
  elif selected_slot not in ('auto',*REPORT_SLOTS):return jsonify(ok=False,error='invalid_slot'),400
  now=bkk_now()
@@ -1118,7 +1143,7 @@ def make_report_claim():
   if selected_slot not in ('auto',key):continue
   selected=delivery_slot(now,key)
   if selected:candidates.append(selected)
- if selected_slot=='batch':candidates=[batch[:4]]
+ if selected_slot=='batch':candidates=batches
  if not candidates:return jsonify(ok=True,claimed=False,ready=False,reason='outside_slot_window')
  for due,key,shift,wd in sorted(candidates):
   try:payload=delivery_payload(due,key,shift,wd,now)
@@ -1135,6 +1160,9 @@ def make_report_claim():
       work_date TEXT NOT NULL,slot TEXT NOT NULL,state TEXT NOT NULL,
       retry_key TEXT NOT NULL,claimed_at TEXT NOT NULL,finished_at TEXT,
       PRIMARY KEY(work_date,slot))""")
+   if selected_slot=='batch':
+    latest,_=batch_info(conn,wd,shift)
+    if latest.get('since') and report_timestamp(latest['since'])!=due:continue
    existing=conn.execute('SELECT state FROM line_delivery_slots WHERE work_date=? AND slot=?',(wd,key)).fetchone()
    if existing:continue
    claim_id=str(uuid.uuid4())
