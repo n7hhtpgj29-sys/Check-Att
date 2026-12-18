@@ -655,7 +655,10 @@ def auto_query_complete():
 
 @app.post('/api/query')
 def start():
- x=request.get_json(silent=True) or {};dept=norm_dept(x.get('department'));now=bkk_now()
+ return enqueue_query(request.get_json(silent=True) or {})
+
+def enqueue_query(x):
+ dept=norm_dept(x.get('department'));now=bkk_now()
  if not dept or dept=='ALL':return jsonify(ok=False,error='Select one department before Query'),400
  source=clean(x.get('source')).upper() or 'MANUAL';task=None
  try:
@@ -1054,13 +1057,60 @@ def make_report_auth():
 def make_report_enabled():
  return os.getenv('LINE_REPORT_MAKE_ENABLED','0')=='1'
 
+def make_shift_window(now):
+ for shift,mode,key,hour in [('D','DAY','day1',8),('N','TONIGHT','night1',20)]:
+  due=datetime.combine(now.date(),dtime(hour,30),BKK)
+  if due<=now<due+timedelta(hours=3):
+   return due,key,shift,now.date().isoformat(),mode
+ return None
+
+@app.post('/api/line-report/make/query')
+def make_shift_query():
+ if not auto_token_ok(request):return jsonify(ok=False,error='unauthorized'),401
+ if not make_report_enabled():return jsonify(ok=False,error='make_delivery_disabled'),403
+ now=bkk_now();window=make_shift_window(now)
+ if not window or now>=window[0]+timedelta(minutes=30):
+  return jsonify(ok=True,started=False,reason='outside_start_window')
+ due,key,shift,wd,mode=window
+ with db() as c:
+  c.write_lock()
+  c.execute('CREATE TABLE IF NOT EXISTS make_shift_batches(work_date TEXT,shift TEXT,job_ids TEXT NOT NULL,PRIMARY KEY(work_date,shift))')
+  if c.execute('SELECT 1 FROM make_shift_batches WHERE work_date=? AND shift=?',(wd,shift)).fetchone():
+   return jsonify(ok=True,started=False,reason='already_started')
+  depts=sorted({r['department'] for r in report_roster(c) if r['shift']==shift})
+  if not depts:return jsonify(ok=False,error='empty_roster'),409
+  c.execute('INSERT INTO make_shift_batches VALUES(?,?,?)',(wd,shift,'[]'))
+ ids=[]
+ for dept in depts:
+  response=app.make_response(enqueue_query(dict(department=dept,work_date=wd,mode=mode,trigger='MAKE_SHIFT')))
+  if response.status_code!=200:return jsonify(ok=False,error='queue_failed',department=dept),503
+  ids.append(response.get_json()['job_id'])
+ with db() as c:
+  c.execute('UPDATE make_shift_batches SET job_ids=? WHERE work_date=? AND shift=?',(json.dumps(ids),wd,shift))
+ return jsonify(ok=True,started=True,department_count=len(ids),work_date=wd,shift=shift)
+
+def make_batch_done(wd,shift):
+ with db() as c:
+  c.execute('CREATE TABLE IF NOT EXISTS make_shift_batches(work_date TEXT,shift TEXT,job_ids TEXT NOT NULL,PRIMARY KEY(work_date,shift))')
+  row=c.execute('SELECT job_ids FROM make_shift_batches WHERE work_date=? AND shift=?',(wd,shift)).fetchone()
+  ids=json.loads(row[0]) if row else []
+  if not ids:return False
+  for jid in ids:
+   saved=c.execute('SELECT payload_json FROM query_journal WHERE job_id=?',(jid,)).fetchone()
+   if not saved or json.loads(saved[0]).get('status')!='done':return False
+ return True
+
 @app.post('/api/line-report/make/claim')
 def make_report_claim():
  if not make_report_auth():return jsonify(ok=False,error='unauthorized'),401
  if not make_report_enabled():return jsonify(ok=False,error='make_delivery_disabled'),403
  x=request.get_json(silent=True) or {}
  selected_slot=clean(x.get('slot')) or 'auto'
- if selected_slot not in ('auto',*REPORT_SLOTS):return jsonify(ok=False,error='invalid_slot'),400
+ if selected_slot=='batch':
+  batch=make_shift_window(bkk_now())
+  if not batch or not make_batch_done(batch[3],batch[2]):
+   return jsonify(ok=True,claimed=False,ready=False,reason='waiting_for_batch')
+ elif selected_slot not in ('auto',*REPORT_SLOTS):return jsonify(ok=False,error='invalid_slot'),400
  now=bkk_now()
  # Automatic Make runs consider all currently due windows, oldest first; at most one report per run.
  candidates=[]
@@ -1068,6 +1118,7 @@ def make_report_claim():
   if selected_slot not in ('auto',key):continue
   selected=delivery_slot(now,key)
   if selected:candidates.append(selected)
+ if selected_slot=='batch':candidates=[batch[:4]]
  if not candidates:return jsonify(ok=True,claimed=False,ready=False,reason='outside_slot_window')
  for due,key,shift,wd in sorted(candidates):
   try:payload=delivery_payload(due,key,shift,wd,now)
