@@ -20,7 +20,7 @@ BASE=Path(__file__).resolve().parent
 DATA=Path(os.getenv('DATA_DIR',str(BASE/'data'))); DATA.mkdir(parents=True,exist_ok=True)
 DB=DATA/'attendance.db'
 TARGET='https://webapp.calcomp.co.th/att/'
-VERSION='12.2.3-make-line-report'
+VERSION='12.2.4-make-line-report'
 BKK=ZoneInfo('Asia/Bangkok')
 DATABASE_URL=os.getenv('DATABASE_URL','').strip()
 AUTO_QUERY_TOKEN=os.getenv('AUTO_QUERY_TOKEN','').strip()
@@ -784,8 +784,8 @@ def saved_report_state(record,day,shift,now):
 def line_report_page():
  # Same access as the existing V12 dashboard. No secret is embedded in the page.
  return """<!doctype html><html lang="th"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
- <title>V12.2.3 — LINE Report</title><style>body{font:16px system-ui;max-width:760px;margin:30px auto;padding:16px;color:#17212b}h2{margin-bottom:8px}a{color:#1463a3}label{display:block;margin:12px 0}select,button{font:inherit;padding:10px;margin:4px}button{cursor:pointer}button:disabled{opacity:.5}pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#f2f5f8;padding:16px;border-radius:10px}</style>
- <p><a href="/">← Attendance V12</a></p><h2>Attendance V12.2.3 — LINE Report</h2><p>อ่านผลตรวจที่บันทึกใน V12 ไม่สั่ง Query ใหม่ และไม่ต้องกรอก Token</p>
+ <title>V12.2.4 — LINE Report</title><style>body{font:16px system-ui;max-width:760px;margin:30px auto;padding:16px;color:#17212b}h2{margin-bottom:8px}a{color:#1463a3}label{display:block;margin:12px 0}select,button{font:inherit;padding:10px;margin:4px}button{cursor:pointer}button:disabled{opacity:.5}pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#f2f5f8;padding:16px;border-radius:10px}</style>
+ <p><a href="/">← Attendance V12</a></p><h2>Attendance V12.2.4 — LINE Report</h2><p>อ่านผลตรวจที่บันทึกใน V12 ไม่สั่ง Query ใหม่ และไม่ต้องกรอก Token</p>
  <label>ช่วงเวลา <select id="view"><option value="DAY">Today (Day)</option><option value="TONIGHT">Tonight (Night)</option><option value="LAST_NIGHT">Last Night</option><option value="LAST_DAY">Last Day</option></select></label>
  <label><input type="checkbox" id="approved"> ยืนยันว่าได้รับอนุญาตให้นำข้อมูลที่บันทึกไว้มาใช้และรายงานภายใน</label>
  <button id="preview" onclick="run()">Preview Report</button> <button id="copy" onclick="copy()" disabled>Copy LINE Report</button>
@@ -978,12 +978,13 @@ def delivery_payload(due,key,shift,wd,now):
      elif status=='QUERY UNAVAILABLE':state='error'
    counts[state]+=1
    if state=='no_scan':missing.setdefault(e['department'],[]).append(e)
- ready=counts['error']==counts['unknown']==0
+ ready=counts['unknown']==0 and counts['present']+counts['no_scan']>0
  result={'ready':ready,'counts':counts,'total':len(roster),'work_date':wd,'shift':shift,'slot':key}
  if not ready:return result
  lines=['Attendance — ผู้ยังไม่สแกน','วันที่: '+date.fromisoformat(wd).strftime('%d/%m/%Y'),
         'กะ: '+shift+' | '+key+' | ทุกแผนก','Total HC: '+str(len(roster)),
-        'Present: '+str(counts['present']),'No Scan: '+str(counts['no_scan']),'']
+        'Present: '+str(counts['present']),'No Scan: '+str(counts['no_scan']),'Query Error: '+str(counts['error']),'']
+ if counts['error']:lines.insert(0,'⚠️ ข้อมูลไม่ครบ • แสดงรายชื่อเฉพาะผู้ที่ตรวจแล้วไม่พบการสแกน')
  for dept,people in sorted(missing.items()):
   lines.append('['+dept+'] — '+str(len(people))+' คน')
   lines.extend('• '+str(e['employee_code'])+' - '+str(e['full_name'] or '') for e in sorted(people,key=lambda p:p['employee_code']))
