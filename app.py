@@ -387,6 +387,8 @@ def setjob(j,**kw):
   jobs[j].update(kw);state=dict(jobs[j])
  history.save_job(j,state)
  schedules.job_state(j,state)
+ if kw.get('status')=='done' and state.get('work_date') and state.get('query_shift'):
+  make_notify(state['work_date'],state['query_shift'],j)
 
 
 def job_signature(department,mode,work_date,missing_only):
@@ -832,7 +834,7 @@ def line_report_page():
    if(!ready)lines.push('ข้อมูลไม่ครบ ห้ามสรุปว่าไม่มาทำงาน');
    if(data.missing_rosters?.length)lines.push('ไม่พบทะเบียนของ: '+data.missing_rosters.join(', '));
    for(const dept of Object.keys(missing).sort()){lines.push('['+dept+'] — '+missing[dept].length+' คน',...missing[dept].sort().map(row=>'• '+row));}
-   lines.push('','ข้อมูลล่าสุด Query เมื่อ : '+(latest?stamp(latest):'ไม่มีข้อมูล'),'ไม่พบการสแกน ไม่ใช่หลักฐานยืนยันว่าขาดงาน','รายงานจากผลตรวจที่บันทึกไว้ ไม่ใช่การตรวจสด');
+   lines.push('','ข้อมูลล่าสุด Query เมื่อ : '+(latest?stamp(latest):'ไม่มีข้อมูล'),'รายงานจากผลตรวจที่บันทึกไว้ ไม่ใช่การตรวจสด');
    message=lines.join('\\n');e('result').textContent=message;e('copy').disabled=false;
   }catch(err){e('result').textContent='ไม่สามารถอ่านข้อมูล: '+err.message}
   finally{e('preview').disabled=false;}
@@ -988,12 +990,10 @@ def delivery_payload(due,key,shift,wd,now):
  lines=['Attendance — ผู้ยังไม่สแกน','วันที่: '+date.fromisoformat(wd).strftime('%d/%m/%Y'),
         'กะ: '+shift+' | '+key+' | ทุกแผนก','Total HC: '+str(len(roster)),
         'Present: '+str(counts['present']),'No Scan: '+str(counts['no_scan']),'Query Error: '+str(counts['error']),'']
- if counts['error']:lines.insert(0,'⚠️ ข้อมูลไม่ครบ • แสดงรายชื่อเฉพาะผู้ที่ตรวจแล้วไม่พบการสแกน')
  for dept,people in sorted(missing.items()):
   lines.append('['+dept+'] — '+str(len(people))+' คน')
   lines.extend('• '+str(e['employee_code'])+' - '+str(e['full_name'] or '') for e in sorted(people,key=lambda p:p['employee_code']))
- lines.extend(['','ข้อมูลล่าสุด Query เมื่อ : '+max(times).strftime('%d/%b/%Y %H:%M:%S'),
-               'ไม่พบการสแกน ไม่ใช่หลักฐานยืนยันว่าขาดงาน'])
+ lines.extend(['','ข้อมูลล่าสุด Query เมื่อ : '+max(times).strftime('%d/%b/%Y %H:%M:%S')])
  result['line_message']='\n'.join(lines)
  return result
 
@@ -1058,6 +1058,41 @@ def make_report_auth():
 def make_report_enabled():
  return os.getenv('LINE_REPORT_MAKE_ENABLED','0')=='1'
 
+def make_notify(wd,shift,jid):
+ # Never pass a roster, credentials or LINE message to the trigger.
+ url=os.getenv('MAKE_BATCH_WEBHOOK_URL','').strip()
+ if not url or not make_report_enabled():return
+ if not re.fullmatch(r'https://hook\.(?:us|eu)[0-9]+\.make\.com/[A-Za-z0-9_-]{16,128}',url):
+  log('Make hook invalid URL');return
+ try:
+  with db() as c:
+   c.write_lock()
+   batch_table(c)
+   data,states=batch_info(c,wd,shift)
+   event=data.get('event_id')
+   if not event or jid not in data['ids'] or data.get('notified'):return
+   if not states or any(s.get('status')!='done' for s in states):return
+   data['notified']=True
+   c.execute('UPDATE make_shift_batches SET job_ids=? WHERE work_date=? AND shift=?',(json.dumps(data),wd,shift))
+  threading.Thread(target=post_make_event,args=(url,event),daemon=True).start()
+ except Exception as exc:log('Make hook check failed '+type(exc).__name__)
+
+def post_make_event(url,event):
+ import urllib.request,urllib.error
+ class NoRedirect(urllib.request.HTTPRedirectHandler):
+  def redirect_request(self,*args):return None
+ req=urllib.request.Request(url,data=json.dumps({'event_id':event}).encode(),headers={'Content-Type':'application/json'},method='POST')
+ for delay in (0,10,45):
+  if delay:time.sleep(delay)
+  try:
+   with urllib.request.build_opener(NoRedirect()).open(req,timeout=12) as resp:
+    if 200<=resp.status<300:
+     log('Make batch webhook accepted');return
+  except urllib.error.HTTPError as exc:
+   if exc.code<500 and exc.code not in (408,429):break
+  except Exception:pass
+ log('Make batch webhook failed')
+
 def make_shift_window(now):
  day=8<=now.hour<20
  work=now.date()-timedelta(days=int(now.hour<8))
@@ -1109,16 +1144,18 @@ def make_shift_query():
   if response.status_code!=200:return jsonify(ok=False,error='queue_failed',department=dept),503
   ids.append(response.get_json()['job_id'])
  with db() as c:
-  c.execute('UPDATE make_shift_batches SET job_ids=? WHERE work_date=? AND shift=? AND job_ids=?',(json.dumps(dict(since=now.isoformat(),ids=ids)),wd,shift,pending))
+  c.execute('UPDATE make_shift_batches SET job_ids=? WHERE work_date=? AND shift=? AND job_ids=?',(json.dumps(dict(since=now.isoformat(),ids=ids,event_id=uuid.uuid4().hex)),wd,shift,pending))
+ make_notify(wd,shift,ids[-1])
  return jsonify(ok=True,started=True,department_count=len(ids),work_date=wd,shift=shift)
 
-def ready_batches(now):
+def ready_batches(now,event_id=None):
  result=[]
  with db() as c:
   batch_table(c)
   current=make_shift_window(now)
   for floor,key,shift,wd,mode in (current,make_shift_window(current[0]-timedelta(seconds=1))):
    data,states=batch_info(c,wd,shift)
+   if event_id and data.get("event_id")!=event_id:continue
    if not states or not all(j.get('status')=='done' for j in states):continue
    since=report_timestamp(data.get('since') or states[0].get('created_at'))
    if since and floor<=since<=now<since+timedelta(hours=3):
@@ -1132,7 +1169,10 @@ def make_report_claim():
  x=request.get_json(silent=True) or {}
  selected_slot=clean(x.get('slot')) or 'auto'
  if selected_slot=='batch':
-  batches=ready_batches(bkk_now())
+  event_id=x.get('event_id')
+  if 'event_id' in x and (not isinstance(event_id,str) or not re.fullmatch('[0-9a-f]{32}',event_id)):
+   return jsonify(ok=True,ready=False,claimed=False,reason='invalid_event')
+  batches=ready_batches(bkk_now(),event_id)
   if not batches:
    return jsonify(ok=True,claimed=False,ready=False,reason='waiting_for_batch')
  elif selected_slot not in ('auto',*REPORT_SLOTS):return jsonify(ok=False,error='invalid_slot'),400
@@ -1170,6 +1210,7 @@ def make_report_claim():
    existing=conn.execute('SELECT state,claimed_at FROM line_delivery_slots WHERE work_date=? AND slot=?',(wd,key)).fetchone()
    if selected_slot=='batch':
     latest,states=batch_info(conn,wd,shift)
+    if event_id and latest.get('event_id')!=event_id:return jsonify(ok=True,ready=False,claimed=False,reason='batch_changed')
     if not states or not all(j.get('status')=='done' for j in states) or report_timestamp(latest.get('since') or states[0].get('created_at'))!=due:
      return jsonify(ok=True,claimed=False,ready=False,reason='batch_changed')
     # Keep the first claim shared with legacy delivery. A later, distinct run
