@@ -1150,7 +1150,13 @@ def make_report_claim():
   except Exception as exc:
    log('Make report unavailable '+type(exc).__name__)
    return jsonify(ok=False,error='report_unavailable'),503
-  if not payload.get('ready'):continue
+  if not payload.get('ready'):
+   if selected_slot=='batch':
+    reason=payload.get('reason') or 'incomplete_batch_results'
+    counts=payload.get('counts',{})
+    log('Make batch blocked '+reason+' counts='+json.dumps(counts))
+    return jsonify(ok=True,claimed=False,ready=False,reason=reason,counts=counts)
+   continue
   message=payload['line_message']
   if len(message.encode('utf-16-le'))//2>5000:return jsonify(ok=False,error='line_message_too_long'),409
   # Share the slot ledger with direct delivery so both mechanisms cannot duplicate a report.
@@ -1160,14 +1166,27 @@ def make_report_claim():
       work_date TEXT NOT NULL,slot TEXT NOT NULL,state TEXT NOT NULL,
       retry_key TEXT NOT NULL,claimed_at TEXT NOT NULL,finished_at TEXT,
       PRIMARY KEY(work_date,slot))""")
+   ledger_key=key
+   existing=conn.execute('SELECT state,claimed_at FROM line_delivery_slots WHERE work_date=? AND slot=?',(wd,key)).fetchone()
    if selected_slot=='batch':
-    latest,_=batch_info(conn,wd,shift)
-    if latest.get('since') and report_timestamp(latest['since'])!=due:continue
-   existing=conn.execute('SELECT state FROM line_delivery_slots WHERE work_date=? AND slot=?',(wd,key)).fetchone()
-   if existing:continue
+    latest,states=batch_info(conn,wd,shift)
+    if not states or not all(j.get('status')=='done' for j in states) or report_timestamp(latest.get('since') or states[0].get('created_at'))!=due:
+     return jsonify(ok=True,claimed=False,ready=False,reason='batch_changed')
+    # Keep the first claim shared with legacy delivery. A later, distinct run
+    # gets a unique ledger entry without deleting history or resetting ACKs.
+    if existing:
+     previous=report_timestamp(existing['claimed_at'])
+     if previous and previous<due:
+      ledger_key=key+':batch:'+due.isoformat()
+      existing=conn.execute('SELECT state FROM line_delivery_slots WHERE work_date=? AND slot=?',(wd,ledger_key)).fetchone()
+    if existing:
+     reason='batch_already_sent' if existing['state'] in ('sent','make_sent') else 'batch_already_claimed'
+     log('Make batch blocked '+reason+' shift='+shift+' since='+due.isoformat())
+     return jsonify(ok=True,claimed=False,ready=False,reason=reason)
+   elif existing:continue
    claim_id=str(uuid.uuid4())
    conn.execute('INSERT INTO line_delivery_slots(work_date,slot,state,retry_key,claimed_at) VALUES(?,?,?,?,?)',
-      (wd,key,'make_claimed',claim_id,now.isoformat(timespec='seconds')))
+      (wd,ledger_key,'make_claimed',claim_id,now.isoformat(timespec='seconds')))
   # Do not log employees or report content.
   log('Make report claimed slot='+key+' work_date='+wd)
   return jsonify(ok=True,claimed=True,ready=True,claim_id=claim_id,work_date=wd,shift=shift,slot=key,
