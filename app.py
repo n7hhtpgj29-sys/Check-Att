@@ -989,6 +989,8 @@ def delivery_payload(due,key,shift,wd,now):
   lines.extend('• '+str(e['employee_code'])+' - '+str(e['full_name'] or '') for e in sorted(people,key=lambda p:p['employee_code']))
  lines.extend(['','ข้อมูลล่าสุด Query เมื่อ : '+max(times).strftime('%d/%b/%Y %H:%M:%S')])
  result['line_message']='\n'.join(lines)
+ import hashlib
+ result['snapshot']=hashlib.sha256(json.dumps([wd,shift,counts,missing,sorted(t.isoformat() for t in times)],sort_keys=True,default=str).encode()).hexdigest()
  return result
 
 @app.post('/api/line-report/deliver')
@@ -1081,11 +1083,102 @@ def post_make_event(url,event):
   try:
    with urllib.request.build_opener(NoRedirect()).open(req,timeout=12) as resp:
     if 200<=resp.status<300:
-     log('Make batch webhook accepted');return
+     log('Make batch webhook accepted');return True
   except urllib.error.HTTPError as exc:
    if exc.code<500 and exc.code not in (408,429):break
   except Exception:pass
  log('Make batch webhook failed')
+
+def manual_table(c):
+ c.execute("""CREATE TABLE IF NOT EXISTS manual_line_events(
+ event_id TEXT PRIMARY KEY, snapshot TEXT UNIQUE NOT NULL, mode TEXT NOT NULL,
+ created TEXT NOT NULL, state TEXT NOT NULL)""")
+
+def manual_payload(mode):
+ now=bkk_now()
+ v=resolve_view(mode,now)
+ wd,shift=v['work_date'],v['shift']
+ with lock:
+  if any(j.get('status') in ('running','queued') and j.get('work_date')==wd and j.get('query_shift')==shift for j in jobs.values()):
+   return {'ready':False,'reason':'busy'}
+ start=datetime.combine(date.fromisoformat(wd),dtime(0),BKK)
+ return delivery_payload(start,'Day' if shift=='D' else 'Night',shift,wd,now)
+
+@app.post('/api/line-report/manual')
+def manual_line():
+ from itsdangerous import URLSafeTimedSerializer,BadSignature
+ if request.headers.get('X-V12-Manual')!='1' or not request.is_json:return jsonify(error='invalid_request'),400
+ if not make_report_enabled() or len(LINE_REPORT_TOKEN)<24:return jsonify(error='disabled'),403
+ signer=URLSafeTimedSerializer(LINE_REPORT_TOKEN,salt='manual-line-v1')
+ try:allowed=signer.loads(request.cookies.get('v12_sender',''),max_age=2592000)=='sender'
+ except BadSignature:allowed=False
+ if not allowed:
+  if not make_report_auth():return jsonify(error='auth'),401
+  res=jsonify(authorized=True)
+  res.set_cookie('v12_sender',signer.dumps('sender'),max_age=2592000,secure=True,httponly=True,samesite='Strict',path='/api/line-report/manual')
+  return res
+ x=request.get_json() or {}
+ action=x.get('action')
+ if action=='status':
+  with db() as c:
+   row=c.execute('SELECT state FROM line_delivery_slots WHERE retry_key=?',(clean(x.get('claim_id')),)).fetchone()
+  return jsonify(state=row[0] if row else 'unknown')
+ mode=x.get('mode')
+ if mode not in MODES or action not in ('preview','send'):return jsonify(error='invalid_request'),400
+ p=manual_payload(mode)
+ if not p.get('ready'):return jsonify(p)
+ if len(p['line_message'].encode('utf-16-le'))//2>5000:return jsonify(error='too_long'),409
+ if action=='preview':return jsonify(p)
+ if x.get('snapshot')!=p['snapshot']:return jsonify(error='changed'),409
+ url=os.getenv('MAKE_BATCH_WEBHOOK_URL','').strip()
+ if not re.fullmatch(r'https://hook\.(?:us|eu)[0-9]+\.make\.com/[A-Za-z0-9_-]{16,128}',url):return jsonify(error='no_hook'),409
+ event=uuid.uuid4()
+ claim=str(event)
+ with db() as c:
+  c.write_lock()
+  manual_table(c)
+  ensure_line_slots(c)
+  old=c.execute('SELECT event_id,state FROM manual_line_events WHERE snapshot=?',(p['snapshot'],)).fetchone()
+  if old and old[1] not in ('failed','changed'):
+   return jsonify(error='duplicate',claim_id=str(uuid.UUID(old[0]))),409
+  if old:c.execute('DELETE FROM manual_line_events WHERE snapshot=?',(p['snapshot'],))
+  c.execute('INSERT INTO manual_line_events VALUES(?,?,?,?,?)',(event.hex,p['snapshot'],mode,bkk_now().isoformat(),'pending'))
+  c.execute('INSERT INTO line_delivery_slots(work_date,slot,state,retry_key,claimed_at) VALUES(?,?,?,?,?)',(p['work_date'],'manual:'+event.hex,'pending',claim,bkk_now().isoformat()))
+ threading.Thread(target=manual_notify,args=(url,event.hex),daemon=True).start()
+ return jsonify(state='pending',claim_id=claim)
+
+def ensure_line_slots(c):
+ c.execute("""CREATE TABLE IF NOT EXISTS line_delivery_slots(
+ work_date TEXT NOT NULL,slot TEXT NOT NULL,state TEXT NOT NULL,
+ retry_key TEXT NOT NULL,claimed_at TEXT NOT NULL,finished_at TEXT,
+ PRIMARY KEY(work_date,slot))""")
+
+def manual_state(c,event,state):
+ c.execute('UPDATE manual_line_events SET state=? WHERE event_id=? AND state=?',(state,event,'pending'))
+ c.execute('UPDATE line_delivery_slots SET state=? WHERE retry_key=? AND state=?',(state,str(uuid.UUID(event)),'pending'))
+
+def manual_notify(url,event):
+ if not post_make_event(url,event):
+  with db() as c:
+   c.write_lock()
+   manual_state(c,event,'failed')
+
+def manual_claim(event):
+ with db() as c:
+  manual_table(c)
+  row=c.execute('SELECT snapshot,mode,created,state FROM manual_line_events WHERE event_id=?',(event,)).fetchone()
+ if not row:return None
+ if row[3]!='pending':return jsonify(ok=True,ready=False,claimed=False,reason='duplicate')
+ p=manual_payload(row[1])
+ with db() as c:
+  c.write_lock()
+  if c.execute('SELECT count(*) FROM manual_line_events WHERE event_id=? AND state=?',(event,'pending')).fetchone()[0]!=1:
+   return jsonify(ok=True,ready=False,claimed=False,reason='duplicate')
+  if p.get('snapshot')!=row[0] or bkk_now()-report_timestamp(row[2])>timedelta(minutes=10):
+   manual_state(c,event,'changed')
+   return jsonify(ok=True,ready=False,claimed=False,reason='changed')
+  manual_state(c,event,'make_claimed')
+ return jsonify(ok=True,claimed=True,claim_id=str(uuid.UUID(event)),**p)
 
 def make_shift_window(now):
  day=8<=now.hour<20
@@ -1166,6 +1259,9 @@ def make_report_claim():
   event_id=x.get('event_id')
   if 'event_id' in x and (not isinstance(event_id,str) or not re.fullmatch('[0-9a-f]{32}',event_id)):
    return jsonify(ok=True,ready=False,claimed=False,reason='invalid_event')
+  if event_id:
+   manual=manual_claim(event_id)
+   if manual is not None:return manual
   batches=ready_batches(bkk_now(),event_id)
   if not batches:
    return jsonify(ok=True,claimed=False,ready=False,reason='waiting_for_batch')
@@ -1220,6 +1316,11 @@ def make_report_claim():
      return jsonify(ok=True,claimed=False,ready=False,reason=reason)
    elif existing:continue
    claim_id=str(uuid.uuid4())
+   manual_table(conn)
+   prior=conn.execute('SELECT state FROM manual_line_events WHERE snapshot=?',(payload['snapshot'],)).fetchone()
+   if prior and prior[0] not in ('failed','changed'):return jsonify(ok=True,ready=False,claimed=False,reason='duplicate_snapshot')
+   if prior:conn.execute('DELETE FROM manual_line_events WHERE snapshot=?',(payload['snapshot'],))
+   conn.execute('INSERT INTO manual_line_events VALUES(?,?,?,?,?)',(uuid.UUID(claim_id).hex,payload['snapshot'],'AUTO',now.isoformat(),'make_claimed'))
    conn.execute('INSERT INTO line_delivery_slots(work_date,slot,state,retry_key,claimed_at) VALUES(?,?,?,?,?)',
       (wd,ledger_key,'make_claimed',claim_id,now.isoformat(timespec='seconds')))
   # Do not log employees or report content.
