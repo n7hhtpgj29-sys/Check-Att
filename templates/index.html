@@ -41,7 +41,7 @@
   <select id="loc"><option value="ALL">ALL LOCATION</option></select><select id="team"><option value="ALL">ALL TEAM</option></select>
   <div class="queryquick"><button class="day" id="qlastday">☀ Last Day</button><button class="day" id="qday">☀ Today</button><button class="night" id="qlast">🌙 Last Night</button><button class="night" id="qtonight">🌙 Tonight</button></div>
   <div class="viewheading"><b id="viewTitle">กำลังโหลดวัน/กะ</b><small id="viewNote">เวลาไทย • Asia/Bangkok (UTC+7)</small><span id="deptlabel" hidden>PE</span></div>
-  <div class="four-actions"><button class="primary" id="qrun">Query Today</button><button id="qmissing">🔄 Recheck missing</button></div>
+  <div class="four-actions"><button class="primary" id="qrun">Query Today</button><button id="qmissing">🔄 Recheck missing</button><button id="sendLine" style="background:#087845;color:white">📤 Send LINE Report</button></div>
   <label class="masterupload"><b>Excel ล่าสุดทั้งแผนก (<span id="masterDept">PE</span>):</b> <input type="file" id="master" accept=".xlsx"></label><button id="upload">PREVIEW / อัปโหลดทับ</button><button id="manage">EMPLOYEE MASTER</button><button id="scheduleBtn" class="ghost">⚙ SETTINGS · MAKE</button><span style="margin-left:auto;color:var(--mut)" id="last"></span>
  </div>
  <div class="progress" id="progress"><div id="pmsg">Preparing...</div><div class="prog"><div id="pfill"></div></div></div>
@@ -122,4 +122,57 @@ async function boot(){networkState();loadSettings();let saved=localStorage.getIt
 <script src="/static/data_recovery.js?v=12.1.1"></script>
 <link rel="stylesheet" href="/static/master_sync.css?v=12.1.2">
 <script src="/static/master_sync.js?v=12.2.5"></script>
+<style>
+@media(min-width:760px){body .four-actions{grid-template-columns:repeat(3,minmax(0,1fr))!important}}
+@media(max-width:759px){#sendLine{grid-column:1/-1}}
+#lineDialog{width:min(460px,92vw);border:none;border-radius:16px;color:#142536;padding:22px}
+#lineDialog::backdrop{background:#10263888}
+#lineText{white-space:pre-wrap;max-height:45vh;overflow:auto;background:#f2f7f6;padding:12px;font:inherit;overflow-wrap:anywhere}
+#lineDialog [hidden]{display:none!important}
+#lineKey{width:100%;margin-bottom:12px}
+</style>
+<dialog id="lineDialog">
+<b>LINE OA · ทุกแผนก</b>
+<p id="lineNote" role="status"></p>
+<input id="lineKey" type="password" autocomplete="off" placeholder="LINE_REPORT_TOKEN" hidden>
+<pre id="lineText" hidden></pre>
+<div style="display:flex;justify-content:flex-end;gap:8px"><button id="lineClose">ปิด</button><button class="primary" id="lineGo" hidden>ยืนยัน</button></div>
+</dialog>
+<script>
+(()=>{
+ const dlg=$('lineDialog'),key=$('lineKey'),go=$('lineGo'),note=$('lineNote'),box=$('lineText');
+ let seq=0,mode,snapshot;
+ const messages={busy:'ยังตรวจไม่เสร็จ กรุณารอทุกแผนก',changed:'ผลเปลี่ยนแล้ว กรุณาเปิดตัวอย่างใหม่',too_long:'ข้อความยาวเกินกำหนด LINE',no_hook:'ยังไม่ได้ตั้ง Webhook',disabled:'ระบบส่ง LINE ยังไม่พร้อม',failed:'ส่ง Webhook ไม่สำเร็จ กรุณาลองใหม่',make_sent:'✅ Make ยืนยันส่ง LINE สำเร็จแล้ว',make_claimed:'Make รับรายงานแล้ว รอยืนยันจาก LINE',pending:'กำลังรอ Make รับรายงาน'};
+ function close(){seq++;key.value='';box.textContent='';dlg.close()}
+ $('lineClose').onclick=close;dlg.oncancel=close;
+ async function run(action,id='',tries=0){
+  const n=++seq,headers={'Content-Type':'application/json','X-V12-Manual':'1'};
+  if(key.value)headers['X-Line-Report-Token']=key.value.trim();
+  key.value='';key.hidden=go.hidden=true;
+  if(action!=='status')note.textContent='กำลังตรวจสอบ…';
+  try{
+   const r=await fetch('/api/line-report/manual',{method:'POST',headers,body:JSON.stringify({action,mode,snapshot,claim_id:id})});
+   const d=await r.json();if(n!==seq)return;
+   if(r.status===401){
+    note.textContent=headers['X-Line-Report-Token']?'Token ไม่ถูกต้อง':'ยืนยันสิทธิ์ด้วย LINE_REPORT_TOKEN จาก Render เฉพาะเครื่องส่วนตัว ระบบจำสิทธิ์ 30 วัน';
+    go.textContent='ดูตัวอย่าง';key.hidden=go.hidden=false;key.focus();go.onclick=()=>run('preview');return
+   }
+   if(d.authorized)return headers['X-Line-Report-Token']?run('preview'):void 0;
+   if(d.error==='duplicate'){note.textContent='มีคำขอส่งผลชุดนี้แล้ว กำลังตรวจสถานะ';return run('status',d.claim_id)}
+   if(!r.ok)throw Error(messages[d.error]||'ตรวจสอบสถานะไม่ได้ กรุณาลองใหม่');
+   if(action==='status'||d.claim_id){
+    note.textContent=messages[d.state]||'ยังไม่พบสถานะ';
+    if(['pending','make_claimed'].includes(d.state)){
+     if(tries<25)setTimeout(()=>{if(seq===n)run('status',d.claim_id||id,tries+1)},3000);
+     else note.textContent+=' • ยังไม่ยืนยัน กรุณาดู History ของ Make 02';
+    }return
+   }
+   if(!d.ready){note.textContent=messages[d.reason]||'ผลยังไม่พร้อมส่ง กรุณาตรวจรายชื่อและผลทุกแผนก'+(d.counts?' • ยังไม่มีผล '+d.counts.unknown+' คน • Error '+d.counts.error+' คน':'');return}
+   snapshot=d.snapshot;box.textContent=d.line_message;box.hidden=false;
+   note.textContent='ส่งเข้ากลุ่ม LINE เดิม รวมทุกแผนกโดยไม่ใช้ตัวกรองหน้าจอ';go.textContent='ยืนยันส่ง LINE';go.hidden=false;go.onclick=()=>run('send')
+  }catch(e){if(seq===n)note.textContent=e.message}
+ }
+ $('sendLine').onclick=()=>{mode=fourState.mode;snapshot='';box.hidden=true;dlg.showModal();run('preview')};
+})();
+</script>
 </body></html>
