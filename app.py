@@ -25,7 +25,6 @@ BKK=ZoneInfo('Asia/Bangkok')
 DATABASE_URL=os.getenv('DATABASE_URL','').strip()
 AUTO_QUERY_TOKEN=os.getenv('AUTO_QUERY_TOKEN','').strip()
 AUTO_GRACE_MINUTES=int(os.getenv('AUTO_GRACE_MINUTES','180'))
-QUERY_PAUSED=True
 app=Flask(__name__)
 app.config['MAX_CONTENT_LENGTH']=20*1024*1024
 jobs={}; lock=threading.RLock(); query_run_lock=threading.Lock()
@@ -393,7 +392,7 @@ def setjob(j,**kw):
   jobs[j].update(kw);state=dict(jobs[j])
  history.save_job(j,state)
  schedules.job_state(j,state)
- if kw.get('status')=='done' and state.get('work_date') and state.get('query_shift'):
+ if not QUERY_PAUSED and kw.get('status')=='done' and state.get('work_date') and state.get('query_shift'):
   make_notify(state['work_date'],state['query_shift'],j)
 
 
@@ -410,6 +409,44 @@ def find_duplicate_job(department,mode,work_date,missing_only):
     return jid,dict(j)
  return '',None
 
+class QueryStopped(Exception):pass
+
+def require_running():
+ if QUERY_PAUSED:raise QueryStopped()
+
+def load_pause():
+ with db() as c:
+  c.execute('CREATE TABLE IF NOT EXISTS query_control (id INTEGER PRIMARY KEY,paused INTEGER NOT NULL)')
+  c.execute('INSERT INTO query_control(id,paused) VALUES(1,1) ON CONFLICT(id) DO NOTHING')
+  return bool(c.execute('SELECT paused FROM query_control WHERE id=1').fetchone()[0])
+
+QUERY_PAUSED=load_pause()
+
+@app.post('/api/query-control')
+def query_control():
+ global QUERY_PAUSED
+ from itsdangerous import URLSafeTimedSerializer,BadSignature
+ if request.headers.get('X-V12-Control')!='1' or not request.is_json:return jsonify(error='invalid_request'),400
+ if not AUTO_QUERY_TOKEN:return jsonify(error='disabled'),403
+ signer=URLSafeTimedSerializer(AUTO_QUERY_TOKEN,salt='query-control-v1')
+ try:allowed=signer.loads(request.cookies.get('v12_control',''),max_age=43200)=='control'
+ except BadSignature:allowed=False
+ if not allowed and not auto_token_ok(request):return jsonify(error='auth'),401
+ action=(request.get_json() or {}).get('action')
+ if action not in ('pause','resume'):return jsonify(error='action'),400
+ with lock:
+  active=sum(j.get('status') in ('queued','running') for j in jobs.values())
+  if action=='resume' and QUERY_PAUSED and active:return jsonify(error='stopping'),409
+  paused=action=='pause'
+  with db() as c:
+   c.write_lock()
+   c.execute('UPDATE query_control SET paused=? WHERE id=1',(int(paused),))
+  QUERY_PAUSED=paused
+  log('Query control paused='+str(paused)+' active='+str(active))
+ res=jsonify(ok=True,paused=paused,active=active)
+ res.set_cookie('v12_control',signer.dumps('control'),max_age=43200,secure=True,httponly=True,samesite='Strict',path='/api/query-control')
+ return res
+
 def job_public(jid,j):
  x=dict(j);x['job_id']=jid
  return x
@@ -418,8 +455,12 @@ def runquery(j,query_shift='ALL',requested_work_date=None,missing_only=False,dep
  department=norm_dept(department)
  if query_run_lock.locked():
   setjob(j,status='queued',current='',message=f'{department} • Waiting for current department query to finish...')
- query_run_lock.acquire()
+ acquired=False
  try:
+  while not acquired:
+   require_running()
+   acquired=query_run_lock.acquire(timeout=0.4)
+  require_running()
   history.capture_today()
   wd=requested_work_date
   rows=history.records(department,wd,query_shift)
@@ -435,6 +476,7 @@ def runquery(j,query_shift='ALL',requested_work_date=None,missing_only=False,dep
    ctx=browser.new_context(ignore_https_errors=True,viewport={'width':1280,'height':900},locale='en-US',timezone_id='Asia/Bangkok',user_agent='Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36')
    ctx.add_init_script("Object.defineProperty(navigator,'webdriver',{get:()=>undefined});");page=ctx.new_page()
    for i,e in enumerate(emps,1):
+    require_running()
     emp=e['employee_code'];setjob(j,current=emp,done=i-1,message=f'{department} • Query {emp}')
     try:r=query_once(page,emp,e.get('group_code',''),e.get('shift','D'),requested_work_date=requested_work_date)
     except Exception as ex:
@@ -445,11 +487,13 @@ def runquery(j,query_shift='ALL',requested_work_date=None,missing_only=False,dep
     setjob(j,done=i);time.sleep(.6)
    if failed:
     for k,emp in enumerate(failed,1):
+     require_running()
      setjob(j,current=emp,message=f'{department} • Retry {k}/{len(failed)}: {emp}')
      try:
       page.wait_for_timeout(1500);ee=next((x for x in emps if x['employee_code']==emp),{});results[emp]=query_once(page,emp,ee.get('group_code',''),ee.get('shift','D'),15,requested_work_date)
      except Exception as ex:log(f'RETRY ERROR dept={department} emp={emp} {type(ex).__name__}: {ex}')
    ctx.close();browser.close()
+  require_running()
   now=bkk_now().strftime('%d/%m/%Y %H:%M:%S');skipped=0
   with db() as c:
    c.write_lock()
@@ -467,10 +511,13 @@ def runquery(j,query_shift='ALL',requested_work_date=None,missing_only=False,dep
   newly_present=sum(1 for r in results.values() if r.get('status')=='PRESENT')
   msg=f'{department} • Rechecked {len(emps)} employee(s) • {newly_present} present' if missing_only else f'{department} attendance updated'
   setjob(j,status='done',current='',done=len(emps),total=len(emps),finished_at=bkk_now().isoformat(timespec='seconds'),message=msg+(' • master changed, skipped '+str(skipped) if skipped else ''),error_count=sum(r.get('status')=='QUERY UNAVAILABLE' for r in results.values()))
+ except QueryStopped:
+  setjob(j,status='cancelled',current='',finished_at=bkk_now().isoformat(timespec='seconds'),message='หยุดตรวจตามคำสั่ง • คงผลเดิมของแผนกนี้')
  except Exception as e:
   log(f'JOB ERROR dept={department} {type(e).__name__}: {e}');setjob(j,status='error',current='',finished_at=bkk_now().isoformat(timespec='seconds'),message=f'{type(e).__name__}: {e}')
  finally:
-  try:query_run_lock.release()
+  try:
+   if acquired:query_run_lock.release()
   except RuntimeError:pass
 
 @app.get('/manifest.webmanifest')
@@ -482,11 +529,7 @@ def health():
  store.ping()
  return jsonify(ok=True,version=VERSION,target=TARGET,headless=os.getenv('PLAYWRIGHT_HEADLESS','0')!='0',tz='Asia/Bangkok',utc_offset='+07:00',server_time=bkk_now().isoformat(timespec='seconds'),system_tz=os.getenv('TZ',''),four_views=list(MODES),history_from='12.1.3 upgrade; older unknown rosters are not inferred',started_at=STARTED_AT,query_busy=query_run_lock.locked(),schedule_store=schedule_store_kind(),data_store=store.kind,persistent_data=store.postgres,persistent_master=store.postgres,persistent_departments=store.postgres,persistent_schedule=store.postgres,auto_query_token_configured=bool(AUTO_QUERY_TOKEN),line_delivery_configured=bool(os.getenv('LINE_CHANNEL_ACCESS_TOKEN','').strip() and os.getenv('LINE_TARGET_ID','').strip()),line_delivery_enabled=False,automatic_scheduler='make_only',make_delivery_enabled=os.getenv('LINE_REPORT_MAKE_ENABLED','0')=='1',make_report_token_configured=len(os.getenv('LINE_REPORT_TOKEN','').strip())>=24)
 @app.get('/')
-def home():
- html=render_template('index.html')
- if QUERY_PAUSED:
-  html=html.replace('<body>','<body><div style="padding:12px;background:#fff1c2;text-align:center;color:#673d00">พัก Query ชั่วคราวทุกแผนก • ข้อมูลที่แสดงเป็นผลเดิม</div><style>#qrun,#qmissing{display:none!important}</style>')
- return html
+def home():return render_template('index.html')
 
 @app.get('/api/departments')
 def departments_list():
@@ -678,6 +721,7 @@ def enqueue_query(x,fresh_after=None):
   if rows is None:return jsonify(ok=False,error='No saved roster for '+v['date_label']+'. Historical data is not inferred from the latest Excel.'),409
   missing_only=bool(x.get('missing_only',False))
   with lock:
+   if QUERY_PAUSED:return jsonify(ok=False,error='Query paused'),409
    # Single process/thread-safe check + insert. Same full query covers missing-only too.
    for jid,existing in jobs.items():
     if existing.get('status') in ('queued','running') and (existing.get('department'),existing.get('work_date'),existing.get('query_shift'))==(dept,wd,query_shift):
@@ -706,7 +750,7 @@ def query_status():
  def sortkey(x):return x.get('created_at') or x.get('started_at') or ''
  active=[x for x in rows if x.get('status') in ('queued','running')]
  active.sort(key=sortkey)
- recent=[x for x in rows if x.get('status') in ('done','error')]
+ recent=[x for x in rows if x.get('status') in ('done','error','cancelled')]
  recent.sort(key=lambda x:x.get('finished_at') or sortkey(x),reverse=True)
  for i,x in enumerate(active,1):x['queue_position']=i
  for x in active+recent:
@@ -716,7 +760,7 @@ def query_status():
   row=c.execute("SELECT * FROM scheduler_contact WHERE id='last'").fetchone()
   contact=dict(row) if row else None
  running=next((x for x in active if x.get('status')=='running'),None)
- return jsonify(ok=True,server_time=bkk_now().isoformat(timespec='seconds'),timezone='Asia/Bangkok',views=[resolve_view(m,bkk_now()) for m in MODES],scheduler_contact=contact,query_busy=query_run_lock.locked(),running=running,active=active,queued=[x for x in active if x.get('status')=='queued'],recent=recent[:8])
+ return jsonify(ok=True,server_time=bkk_now().isoformat(timespec='seconds'),timezone='Asia/Bangkok',views=[resolve_view(m,bkk_now()) for m in MODES],scheduler_contact=contact,query_paused=QUERY_PAUSED,query_busy=query_run_lock.locked(),running=running,active=active,queued=[x for x in active if x.get('status')=='queued'],recent=recent[:8])
 
 @app.get('/api/job/<j>')
 def job(j):
@@ -1235,6 +1279,7 @@ def make_shift_query():
  ids=[]
  for dept in depts:
   response=app.make_response(enqueue_query(dict(department=dept,work_date=wd,mode=mode,trigger='MAKE_SHIFT'),fresh_after=now))
+  if QUERY_PAUSED:return jsonify(ok=True,started=False,reason='query_paused')
   if response.status_code!=200:return jsonify(ok=False,error='queue_failed',department=dept),503
   ids.append(response.get_json()['job_id'])
  with db() as c:
