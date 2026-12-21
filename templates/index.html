@@ -20,7 +20,17 @@
 .compare .barrow{grid-template-columns:minmax(0,1fr) auto;min-width:0;gap:5px;margin:0}
 </style>
 <link rel="stylesheet" href="/static/shift_views.css?v=12.1.3">
-</head>
+<style>
+#controlBar{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;margin:10px 0;padding:10px 14px;border:1px solid #d7e0e7;border-radius:12px;background:#f7fafc}
+#controlState{font-size:14px;flex:1 1 180px}
+#controlBar button,#controlConfirm{background:#b42318;color:white;border:none;padding:11px 18px;border-radius:10px}
+#controlBar[data-paused="true"] button,#controlConfirm[data-resume="true"]{background:#087862}
+#controlDialog{width:min(430px,92vw);border:0;border-radius:16px;padding:22px;color:#142536}
+#controlDialog::backdrop{background:#10263888}
+#controlAuth[hidden]{display:none}
+#controlKey{width:100%;box-sizing:border-box;margin-top:8px}
+#controlError{color:#b42318}
+</style></head>
 <body>
 <header><div><b>CAL-COMP ATTENDANCE & MANPOWER</b><div class="ver">Multi Department v12.1.3 • Thai Time / Four Views</div></div><div style="text-align:right"><span id="clock"></span><div id="netstate" class="netdot"><i></i><span>Online</span></div><div id="querylive" class="querylive idle">🟢 IDLE</div></div></header>
 <div class="wrap">
@@ -41,6 +51,16 @@
   <select id="loc"><option value="ALL">ALL LOCATION</option></select><select id="team"><option value="ALL">ALL TEAM</option></select>
   <div class="queryquick"><button class="day" id="qlastday">☀ Last Day</button><button class="day" id="qday">☀ Today</button><button class="night" id="qlast">🌙 Last Night</button><button class="night" id="qtonight">🌙 Tonight</button></div>
   <div class="viewheading"><b id="viewTitle">กำลังโหลดวัน/กะ</b><small id="viewNote">เวลาไทย • Asia/Bangkok (UTC+7)</small><span id="deptlabel" hidden>PE</span></div>
+  <div id="controlBar">
+   <span id="controlState" role="status">กำลังอ่านสถานะ Query…</span>
+   <button id="querySwitch" type="button" disabled>หยุด Query</button>
+  </div>
+  <dialog id="controlDialog">
+   <h3 id="controlTitle"></h3><p id="controlDetail"></p>
+   <label id="controlAuth" hidden>ยืนยันด้วย AUTO_QUERY_TOKEN จาก Render (จำสิทธิ์ 12 ชั่วโมงในเครื่องนี้)<input type="password" id="controlKey" autocomplete="off"></label>
+   <p id="controlError" role="alert"></p>
+   <div style="display:flex;gap:10px;justify-content:flex-end"><button id="controlCancel">ยกเลิก</button><button id="controlConfirm">ยืนยัน</button></div>
+  </dialog>
   <div class="four-actions"><button class="primary" id="qrun">Query Today</button><button id="qmissing">🔄 Recheck missing</button><button id="sendLine" style="background:#087845;color:white">📤 Send LINE Report</button></div>
   <label class="masterupload"><b>Excel ล่าสุดทั้งแผนก (<span id="masterDept">PE</span>):</b> <input type="file" id="master" accept=".xlsx"></label><button id="upload">PREVIEW / อัปโหลดทับ</button><button id="manage">EMPLOYEE MASTER</button><button id="scheduleBtn" class="ghost">⚙ SETTINGS · MAKE</button><span style="margin-left:auto;color:var(--mut)" id="last"></span>
  </div>
@@ -57,7 +77,7 @@
 <div class="modal" id="emodal"><div class="modalbox"><div class="modalhead"><div><b>Employee Master — <span id="emasterDept">PE</span></b><div class="backupnote" id="backupinfo">iPhone backup: checking...</div></div><button class="close" onclick="$('emodal').classList.remove('open')">✕</button></div><div class="modalbody"><div class="mastertools"><button class="primary" onclick="editEmp({})">+ ADD EMPLOYEE</button><button class="ghost" onclick="$('deptmasterfile').click()">📄 UPLOAD EXCEL</button><input id="deptmasterfile" type="file" accept=".xlsx" hidden onchange="uploadMasterFromModal(this)"><button class="ghost" onclick="backupMaster(false)">💾 BACKUP TO IPHONE</button><button class="ghost" onclick="restoreMaster()">♻️ RESTORE</button><button class="ghost" onclick="exportMasterFile()">⬇️ EXPORT JSON</button><button class="ghost" onclick="$('backupfile').click()">⬆️ IMPORT JSON</button><input id="backupfile" type="file" accept="application/json,.json" hidden onchange="importMasterFile(this)"></div><div class="scroll"><table class="mastertable"><thead><tr><th>EMP NO.</th><th>NAME</th><th>DEPT</th><th>LOCATION</th><th>TEAM</th><th>GROUP</th><th>SHIFT</th><th>ACTIVE</th><th></th></tr></thead><tbody id="erows"></tbody></table></div></div></div></div>
 <div class="modal" id="smodal"><div class="modalbox" style="width:min(680px,96vw)"><div class="modalhead"><div><b>⚙️ Settings — <span id="scheduleDept">PE</span></b><div class="backupnote">ตั้งเวลาอัตโนมัติผ่าน Make เท่านั้น</div></div><button class="close" onclick="$('smodal').classList.remove('open')">✕</button></div><div class="settingsbox"><p>ปิดตารางตรวจของ V12 และการตรวจซ้ำอัตโนมัติแล้ว • ตั้งเวลาที่ Make 01 และส่ง LINE ผ่าน Make 02</p><div class="schedulebox" style="display:none"><div class="schedulehead"><div><b>☁️ Server Auto Query Schedule</b><small>แก้เวลาแยกแต่ละ Department ได้ • Timezone: Asia/Bangkok</small></div><label class="weekday"><input id="autoEnabled" type="checkbox"> ON</label></div><div class="weekdays" id="workdayChecks"><label class="weekday"><input type="checkbox" value="0">Mon</label><label class="weekday"><input type="checkbox" value="1">Tue</label><label class="weekday"><input type="checkbox" value="2">Wed</label><label class="weekday"><input type="checkbox" value="3">Thu</label><label class="weekday"><input type="checkbox" value="4">Fri</label><label class="weekday"><input type="checkbox" value="5">Sat</label><label class="weekday"><input type="checkbox" value="6">Sun</label></div><div class="thai-zone">🇹🇭 ใส่เวลาไทยเท่านั้น • Asia/Bangkok • UTC+7<br>รูปแบบ 24 ชั่วโมง เช่น 4:40 PM = 16:40</div><div class="thai-day-note">Mon–Sun คือวันที่ให้เริ่มตรวจ: รอบ 06:00 Last Night วันอาทิตย์ใช้ตรวจคืนวันเสาร์<br>Today ตั้งได้หลายรอบ เช่น 08:15 และ 18:00 • Last Day = กลางวันเมื่อวาน</div><div id="thaiRules"></div><button id="addScheduleRule" type="button" style="margin-top:10px">＋ เพิ่มรอบตรวจ</button><div id="scheduleSaveState" class="save-state"></div><button id="saveSchedule" class="primary" style="width:100%;margin-top:12px">SAVE DEPARTMENT SCHEDULE</button><div id="schedulePersistence"></div><p><a href="/static/guide-v1213.html" target="_blank" rel="noopener">คู่มือ V12.1.3 / วิธีตั้งเวลาไทย</a></p><div class="schedulemeta" id="scheduleMeta">Loading schedule...</div></div><div style="display:none"><div class="settingrow"><div><label>Auto Recheck Missing</label><small>ทำงานเฉพาะ Department ที่เลือก และ Query ล่าสุด ขณะเปิด PWA</small></div><input id="autoRecheck" type="checkbox"></div><div class="settingrow"><div><label>Recheck interval</label><small>แนะนำ 5 นาทีขึ้นไป</small></div><select id="autoInterval"><option value="2">2 min</option><option value="5">5 min</option><option value="10">10 min</option><option value="15">15 min</option></select></div></div><div class="settingrow"><div><label>Department backup</label><small id="settingsBackupInfo">No backup yet</small></div><button onclick="backupState(false)">Backup now</button></div><div class="settingrow"><div><label>PWA mode</label><small id="pwaMode">Browser</small></div><span id="healthVersion">...</span></div></div></div></div>
 <div id="toast" class="toast"></div>
-<script src="/static/shift_views.js?v=12.1.3"></script>
+<script src="/static/shift_views.js?v=12.3.1"></script>
 <script>
 const $=id=>document.getElementById(id);let currentEmployees=[],currentDepartments=[],lastQueryPayload=null,jobRunning=false,autoTimer=null,queryStatusTimer=null,lastGlobalActive=false,lastRecentJobKey='';let settings={autoRecheck:false,intervalMin:5};const SETTINGS_KEY='ccAttendanceSettingsV9',LAST_DEPT_KEY='ccAttendanceDepartmentV9';const sortState={day:{key:'default',dir:1},night:{key:'default',dir:1}};setInterval(updateThaiClock,1000);
 function dept(){return $('dept').value||'PE'}function masterKey(){return `ccAttendanceMasterV9:${dept()}`}function stateKey(){return `ccAttendanceStateV9:${dept()}`}function lastQueryKey(){return `ccAttendanceLastQueryV9:${dept()}`}
