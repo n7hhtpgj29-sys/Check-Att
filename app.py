@@ -25,6 +25,7 @@ BKK=ZoneInfo('Asia/Bangkok')
 DATABASE_URL=os.getenv('DATABASE_URL','').strip()
 AUTO_QUERY_TOKEN=os.getenv('AUTO_QUERY_TOKEN','').strip()
 AUTO_GRACE_MINUTES=int(os.getenv('AUTO_GRACE_MINUTES','180'))
+QUERY_PAUSED=True
 app=Flask(__name__)
 app.config['MAX_CONTENT_LENGTH']=20*1024*1024
 jobs={}; lock=threading.RLock(); query_run_lock=threading.Lock()
@@ -481,7 +482,11 @@ def health():
  store.ping()
  return jsonify(ok=True,version=VERSION,target=TARGET,headless=os.getenv('PLAYWRIGHT_HEADLESS','0')!='0',tz='Asia/Bangkok',utc_offset='+07:00',server_time=bkk_now().isoformat(timespec='seconds'),system_tz=os.getenv('TZ',''),four_views=list(MODES),history_from='12.1.3 upgrade; older unknown rosters are not inferred',started_at=STARTED_AT,query_busy=query_run_lock.locked(),schedule_store=schedule_store_kind(),data_store=store.kind,persistent_data=store.postgres,persistent_master=store.postgres,persistent_departments=store.postgres,persistent_schedule=store.postgres,auto_query_token_configured=bool(AUTO_QUERY_TOKEN),line_delivery_configured=bool(os.getenv('LINE_CHANNEL_ACCESS_TOKEN','').strip() and os.getenv('LINE_TARGET_ID','').strip()),line_delivery_enabled=False,automatic_scheduler='make_only',make_delivery_enabled=os.getenv('LINE_REPORT_MAKE_ENABLED','0')=='1',make_report_token_configured=len(os.getenv('LINE_REPORT_TOKEN','').strip())>=24)
 @app.get('/')
-def home(): return render_template('index.html')
+def home():
+ html=render_template('index.html')
+ if QUERY_PAUSED:
+  html=html.replace('<body>','<body><div style="padding:12px;background:#fff1c2;text-align:center;color:#673d00">พัก Query ชั่วคราวทุกแผนก • ข้อมูลที่แสดงเป็นผลเดิม</div><style>#qrun,#qmissing{display:none!important}</style>')
+ return html
 
 @app.get('/api/departments')
 def departments_list():
@@ -653,6 +658,7 @@ def auto_query_complete():
 
 @app.post('/api/query')
 def start():
+ if QUERY_PAUSED:return jsonify(ok=False,error='พักการตรวจชั่วคราว • ดูผลเดิมได้'),409
  return enqueue_query(request.get_json(silent=True) or {})
 
 def enqueue_query(x,fresh_after=None):
@@ -1204,6 +1210,7 @@ def batch_info(c,wd,shift):
 @app.post('/api/line-report/make/query')
 def make_shift_query():
  if not auto_token_ok(request):return jsonify(ok=False,error='unauthorized'),401
+ if QUERY_PAUSED:return jsonify(ok=True,started=False,reason='query_paused')
  if not make_report_enabled():return jsonify(ok=False,error='make_delivery_disabled'),403
  now=bkk_now().replace(microsecond=0)
  due,key,shift,wd,mode=make_shift_window(now)
