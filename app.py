@@ -429,8 +429,17 @@ def query_control():
  if request.headers.get('X-V12-Control')!='1' or not request.is_json:return jsonify(error='invalid_request'),400
  if not AUTO_QUERY_TOKEN:return jsonify(error='disabled'),403
  signer=URLSafeTimedSerializer(AUTO_QUERY_TOKEN,salt='query-control-v1')
- try:allowed=signer.loads(request.cookies.get('v12_control',''),max_age=43200)=='control'
+ try:allowed=signer.loads(request.cookies.get('v12_control',''),max_age=31536000)=='control'
  except BadSignature:allowed=False
+ device_action=(request.get_json() or {}).get('action')
+ if device_action in ('remember','forget'):
+  res=jsonify(remembered=allowed and device_action=='remember')
+  res.headers['Cache-Control']='no-store'
+  if device_action=='forget':
+   res.delete_cookie('v12_control',path='/api/query-control',secure=True,httponly=True,samesite='Strict')
+  elif allowed:
+   res.set_cookie('v12_control',signer.dumps('control'),max_age=31536000,secure=True,httponly=True,samesite='Strict',path='/api/query-control')
+  return res
  if not allowed and not auto_token_ok(request):return jsonify(error='auth'),401
  action=(request.get_json() or {}).get('action')
  if action not in ('pause','resume'):return jsonify(error='action'),400
@@ -444,7 +453,7 @@ def query_control():
   QUERY_PAUSED=paused
   log('Query control paused='+str(paused)+' active='+str(active))
  res=jsonify(ok=True,paused=paused,active=active)
- res.set_cookie('v12_control',signer.dumps('control'),max_age=43200,secure=True,httponly=True,samesite='Strict',path='/api/query-control')
+ res.set_cookie('v12_control',signer.dumps('control'),max_age=31536000,secure=True,httponly=True,samesite='Strict',path='/api/query-control')
  return res
 
 def job_public(jid,j):
@@ -1160,12 +1169,21 @@ def manual_line():
  if request.headers.get('X-V12-Manual')!='1' or not request.is_json:return jsonify(error='invalid_request'),400
  if not make_report_enabled() or len(LINE_REPORT_TOKEN)<24:return jsonify(error='disabled'),403
  signer=URLSafeTimedSerializer(LINE_REPORT_TOKEN,salt='manual-line-v1')
- try:allowed=signer.loads(request.cookies.get('v12_sender',''),max_age=2592000)=='sender'
+ try:allowed=signer.loads(request.cookies.get('v12_sender',''),max_age=31536000)=='sender'
  except BadSignature:allowed=False
+ device_action=(request.get_json() or {}).get('action')
+ if device_action in ('remember','forget'):
+  res=jsonify(remembered=allowed and device_action=='remember')
+  res.headers['Cache-Control']='no-store'
+  if device_action=='forget':
+   res.delete_cookie('v12_sender',path='/api/line-report/manual',secure=True,httponly=True,samesite='Strict')
+  elif allowed:
+   res.set_cookie('v12_sender',signer.dumps('sender'),max_age=31536000,secure=True,httponly=True,samesite='Strict',path='/api/line-report/manual')
+  return res
  if not allowed:
   if not make_report_auth():return jsonify(error='auth'),401
   res=jsonify(authorized=True)
-  res.set_cookie('v12_sender',signer.dumps('sender'),max_age=2592000,secure=True,httponly=True,samesite='Strict',path='/api/line-report/manual')
+  res.set_cookie('v12_sender',signer.dumps('sender'),max_age=31536000,secure=True,httponly=True,samesite='Strict',path='/api/line-report/manual')
   return res
  x=request.get_json() or {}
  action=x.get('action')
