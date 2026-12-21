@@ -11,6 +11,45 @@ function thaiTime(value,clockOnly=false){
 function updateThaiClock(){const e=document.getElementById('clock');if(e)e.textContent=thaiTime(new Date(Date.now()+fourState.clockOffset).toISOString())+' • TH (UTC+7)';}
 function fourLabel(m){return {DAY:'Today',LAST_DAY:'Last Day',LAST_NIGHT:'Last Night',TONIGHT:'Tonight'}[m]||m;}
 function selectFourView(mode){fourState.mode=mode;$('shift').value=['DAY','LAST_DAY'].includes(mode)?'D':'N';$('loc').value='ALL';$('team').value='ALL';load().catch(e=>toast(e.message));}
+function showControlState(paused,active){
+ fourState.paused=paused;
+ const stopping=paused&&active.length>0,btn=$('querySwitch');
+ if(!btn)return;
+ $('controlBar').dataset.paused=String(paused);
+ $('controlState').textContent=stopping?'กำลังหยุด • รอคำขอปัจจุบันจบ':paused?'พัก Query ทุกแผนก • แสดงข้อมูลที่บันทึกไว้':active.length?'กำลังตรวจและรอคิว '+active.length+' งาน • ทุกแผนก':'เปิดรับ Query จาก Make และหน้าเว็บ';
+ btn.textContent=stopping?'กำลังหยุด…':paused?'▶ เปิดรับ Query':'■ หยุด Query ทุกแผนก';
+ btn.disabled=stopping||fourState.controlBusy===true;
+}
+function installQuerySwitch(){
+ const dlg=$('controlDialog'),btn=$('querySwitch'),key=$('controlKey'),ok=$('controlConfirm');
+ if(!btn)return;
+ let action;
+ btn.onclick=()=>{
+  const resume=fourState.paused;
+  action=resume?'resume':'pause';
+  $('controlTitle').textContent=resume?'เปิดรับ Query ทุกแผนก?':'หยุด Query ทุกแผนก?';
+  $('controlDetail').textContent=resume?'อนุญาตให้ Make และหน้าเว็บเริ่มงานใหม่ งานที่ยกเลิกจะไม่เริ่มเอง':'ยกเลิกคิวและหยุดหลังคำขอปัจจุบันจบ ผลของแผนกที่ตรวจไม่จบจะไม่ถูกบันทึก ระบบจะพักจนกว่าจะเปิดเอง';
+  ok.dataset.resume=String(resume);ok.textContent=resume?'เปิดรับ Query':'ยืนยันหยุด';
+  $('controlError').textContent='';$('controlAuth').hidden=true;key.value='';dlg.showModal();
+ };
+ $('controlCancel').onclick=()=>dlg.close();
+ dlg.onclose=()=>{key.value=''};
+ ok.onclick=async()=>{
+  if(fourState.controlBusy)return;
+  fourState.controlBusy=true;btn.disabled=ok.disabled=true;
+  const headers={'Content-Type':'application/json','X-V12-Control':'1'};
+  if(key.value)headers['X-Auto-Query-Token']=key.value.trim();
+  key.value='';
+  try{
+   const r=await fetch('/api/query-control',{method:'POST',headers,body:JSON.stringify({action})});
+   const d=await r.json();
+   if(r.status===401){$('controlAuth').hidden=false;key.focus();$('controlError').textContent=headers['X-Auto-Query-Token']?'Token ไม่ถูกต้อง':'';return}
+   if(!r.ok||!d.ok)throw Error(d.error==='stopping'?'กรุณารอให้งานหยุดก่อน':'เปลี่ยนสถานะไม่ได้');
+   dlg.close();showControlState(d.paused,fourState.active);syncFourButtons(fourState.active);
+  }catch(e){$('controlError').textContent=e.message}
+  finally{fourState.controlBusy=false;ok.disabled=false;showControlState(fourState.paused,fourState.active);refreshFourStatus()}
+ };
+}
 function syncFourButtons(active=[]){
  fourState.active=active;
  for(const [id,m] of [['qlastday','LAST_DAY'],['qday','DAY'],['qlast','LAST_NIGHT'],['qtonight','TONIGHT']]){
@@ -19,10 +58,10 @@ function syncFourButtons(active=[]){
   b.innerHTML=`<b>${m.includes('NIGHT')?'🌙':'☀'} ${fourLabel(m)}</b><small>${esc(v?.date_label||'Loading date…')}</small>`;
  }
  const busy=active.find(x=>x.department===dept()&&x.work_date===fourState.view?.work_date&&x.query_shift===fourState.view?.shift);
- $('qrun').disabled=!!busy||dept()==='ALL'||!fourState.known;
+ $('qrun').disabled=fourState.paused!==false||!!busy||dept()==='ALL'||!fourState.known;
  $('qrun').textContent=busy?`🔄 ${busy.status.toUpperCase()} ${busy.done||0}/${busy.total||0}`:`🔄 Query ${fourLabel(fourState.mode)}`;
  const all=dept()==='ALL';
- $('qmissing').disabled=!!fourState.submitting||!fourState.known||!!busy||(all&&active.some(x=>x.work_date===fourState.view?.work_date&&x.query_shift===fourState.view?.shift));
+ $('qmissing').disabled=fourState.paused!==false||!!fourState.submitting||!fourState.known||!!busy||(all&&active.some(x=>x.work_date===fourState.view?.work_date&&x.query_shift===fourState.view?.shift));
  $('qmissing').textContent=all?'🔄 Recheck all missing':'🔄 Recheck missing';
 }
 async function loadFourDashboard(){
@@ -108,12 +147,12 @@ async function refreshFourStatus(){
   fourState.clockOffset=new Date(d.server_time).getTime()-Date.now();updateThaiClock();
   if(prior&&fourState.views.find(x=>x.mode===fourState.mode)?.work_date!==prior)await load();
   const active=d.active||[],running=d.running||active[0],recent=d.recent||[],j=running||recent[0];
-  syncFourButtons(active);jobRunning=active.some(x=>x.department===dept());
+  showControlState(d.query_paused===true,active);syncFourButtons(active);jobRunning=active.some(x=>x.department===dept());
   const head=$('querylive'),bar=$('livequerybar');bar.style.display='block';
   if(j){
    let trigger=j.source==='AUTO'?(j.trigger==='schedule'?'AUTO • Scheduled':j.trigger==='workflow_dispatch'?'AUTO • Manual trigger':'AUTO'):'MANUAL';
    const label=j.status==='done'?(j.error_count?'COMPLETED WITH ERRORS':'COMPLETED'):j.status.toUpperCase();
-   head.textContent=`${running?'🔄':j.status==='error'?'🔴':'✅'} ${trigger} • ${j.department} • ${fourLabel(j.mode)} • ${label}`;
+   head.textContent=`${running?'🔄':j.status==='error'?'🔴':j.status==='cancelled'?'⏹':'✅'} ${trigger} • ${j.department} • ${fourLabel(j.mode)} • ${label}`;
    $('livequerytitle').textContent=head.textContent;
    const timing=[j.scheduled_at?'ตั้งไว้ '+thaiTime(j.scheduled_at):'',j.started_at?'เริ่มจริง '+thaiTime(j.started_at):'รอเริ่ม',j.finished_at?'จบ '+thaiTime(j.finished_at):'',j.start_delay_minutes!==undefined?'เริ่มช้า '+j.start_delay_minutes+' นาที':''].filter(Boolean).join(' | ');
    $('livequerymeta').textContent=`${j.date_label||j.work_date} • ${j.done||0}/${j.total||0} • ${timing} • เวลาไทย`;
@@ -167,6 +206,7 @@ async function saveFourSchedule(){
  }catch(e){alert(e.message);}finally{$('saveSchedule').disabled=false;}
 }
 function initFourViews(){
+ installQuerySwitch();
  $('qrun').onclick=()=>startQuery({mode:fourState.mode});
  $('qlastday').onclick=()=>selectFourView('LAST_DAY');$('qday').onclick=()=>selectFourView('DAY');$('qlast').onclick=()=>selectFourView('LAST_NIGHT');$('qtonight').onclick=()=>selectFourView('TONIGHT');
  $('qmissing').onclick=()=>startQuery({mode:fourState.mode,missing_only:true});
